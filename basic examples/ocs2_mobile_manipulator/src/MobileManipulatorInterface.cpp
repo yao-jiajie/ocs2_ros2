@@ -37,6 +37,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "ocs2_mobile_manipulator/MobileManipulatorInterface.h"
 
+#include <ocs2_core/augmented_lagrangian/AugmentedLagrangian.h>
+#include <ocs2_core/constraint/LinearStateInputConstraint.h>
 #include <ocs2_core/initialization/DefaultInitializer.h>
 #include <ocs2_core/misc/LoadData.h>
 #include <ocs2_core/misc/LoadStdVectorOfPair.h>
@@ -55,11 +57,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "ocs2_mobile_manipulator/constraint/BodyRelativeConstraint.h"
 
 #include "ocs2_mobile_manipulator/constraint/MobileManipulatorSelfCollisionConstraint.h"
+#include "ocs2_mobile_manipulator/cost/BaseTrackingCost.h"
 #include "ocs2_mobile_manipulator/cost/QuadraticInputCost.h"
+#include "ocs2_mobile_manipulator/cost/ReadyPostureCost.h"
+#include "ocs2_mobile_manipulator/cost/SnapshotScaledStateCost.h"
 #include "ocs2_mobile_manipulator/dynamics/DefaultManipulatorDynamics.h"
 #include "ocs2_mobile_manipulator/dynamics/FloatingArmManipulatorDynamics.h"
 #include "ocs2_mobile_manipulator/dynamics/FullyActuatedFloatingArmManipulatorDynamics.h"
 #include "ocs2_mobile_manipulator/dynamics/WheelBasedMobileManipulatorDynamics.h"
+#include "ocs2_mobile_manipulator/model/RobotTaskConfig.h"
+#include "ocs2_mobile_manipulator/reference/MobileManipulatorReferenceManager.h"
 
 // Boost
 #include <boost/filesystem/operations.hpp>
@@ -138,6 +145,21 @@ namespace ocs2::mobile_manipulator
         manipulatorModelInfo_ = createManipulatorModelInfo(
             *pinocchioInterfacePtr_, modelType, baseFrame, eeFrame, eeFrame1);
 
+        // Parse and validate robot/task semantics exactly once, before references and costs are built.
+        taskConfig_ = loadRobotTaskConfig(taskFile, manipulatorModelInfo_);
+        if (taskConfig_->phaseManagementActive())
+        {
+            const auto& model = pinocchioInterfacePtr_->getModel();
+            const Eigen::Index armDim = static_cast<Eigen::Index>(manipulatorModelInfo_.armDim);
+            const vector_t lower = model.lowerPositionLimit.tail(armDim);
+            const vector_t upper = model.upperPositionLimit.tail(armDim);
+            if ((taskConfig_->readyPosture.array() < lower.array()).any() ||
+                (taskConfig_->readyPosture.array() > upper.array()).any())
+            {
+                throw std::invalid_argument("readyPosture.q violates the Pinocchio joint position limits.");
+            }
+        }
+
         bool usePreComputation = true;
         bool recompileLibraries = true;
         std::cerr << "\n #### Model Settings:";
@@ -171,26 +193,152 @@ namespace ocs2::mobile_manipulator
         ddpSettings_ = ddp::loadSettings(taskFile, "ddp");
         mpcSettings_ = mpc::loadSettings(taskFile, "mpc");
 
-        // Reference Manager
-        referenceManagerPtr_ = std::make_shared<ReferenceManager>();
+        // Reference Manager. The custom manager publishes one immutable snapshot before each solve.
+        if (taskConfig_->phaseManagementActive())
+        {
+            auto phaseReferenceManager = std::make_shared<MobileManipulatorReferenceManager>(taskConfig_);
+            if (taskConfig_->armMotion.activate) {
+                phaseReferenceManager->setArmReferencePlanner(
+                    std::make_shared<ArmReferencePlanner>(*pinocchioInterfacePtr_, taskConfig_));
+            }
+            snapshotStore_ = phaseReferenceManager->snapshotStore();
+            referenceManagerPtr_ = std::move(phaseReferenceManager);
+        }
+        else
+        {
+            referenceManagerPtr_ = std::make_shared<ReferenceManager>();
+        }
 
         /*
          * Optimal control problem
          */
         // Cost
         problem_.costPtr->add("inputCost", getQuadraticInputCost(taskFile));
+        if (taskConfig_->phaseManagementActive())
+        {
+            problem_.stateCostPtr->add(
+                "baseTracking", std::make_unique<BaseTrackingCost>(
+                    taskConfig_->layout, taskConfig_->baseTrackingQ, snapshotStore_));
+            problem_.stateCostPtr->add(
+                "readyPosture", std::make_unique<ReadyPostureCost>(
+                    taskConfig_->layout, taskConfig_->readyPostureQ, snapshotStore_));
+        }
 
         // Constraints
         // joint limits constraint
         problem_.softConstraintPtr->add("jointLimits",
                                         getJointLimitSoftConstraint(*pinocchioInterfacePtr_, taskFile));
+        if (taskConfig_->armMotion.activate) {
+            const int n=manipulatorModelInfo_.armDim;
+            const auto& bounds=executionInputLimits_;
+            auto makeArmConstraint = [&]() {
+                vector_t e(4*n);
+                e << -bounds.lowerInput.tail(n), bounds.upperInput.tail(n),
+                     -bounds.boundaryGain*bounds.lowerPosition,
+                     bounds.boundaryGain*bounds.upperPosition;
+                matrix_t C=matrix_t::Zero(4*n,manipulatorModelInfo_.stateDim);
+                matrix_t D=matrix_t::Zero(4*n,manipulatorModelInfo_.inputDim);
+                D.block(0,bounds.armInputOffset,n,n).setIdentity();
+                D.block(n,bounds.armInputOffset,n,n)=-matrix_t::Identity(n,n);
+                D.block(2*n,bounds.armInputOffset,n,n).setIdentity();
+                D.block(3*n,bounds.armInputOffset,n,n)=-matrix_t::Identity(n,n);
+                C.block(2*n,bounds.armStateOffset,n,n)=bounds.boundaryGain*matrix_t::Identity(n,n);
+                C.block(3*n,bounds.armStateOffset,n,n)=-bounds.boundaryGain*matrix_t::Identity(n,n);
+                return std::make_unique<LinearStateInputConstraint>(e,C,D);
+            };
+            problem_.inequalityConstraintPtr->add("armInputLimits",makeArmConstraint());
+            problem_.inequalityLagrangianPtr->add("armInputLimits",create(makeArmConstraint(),
+                augmented::SlacknessSquaredHingePenalty::create({2000.0,0.2})));
+        }
+        const bool activateBaseInputLimits = pt.get<bool>("baseInputLimits.activate", false);
+        if (activateBaseInputLimits &&
+            manipulatorModelInfo_.manipulatorModelType ==
+                ManipulatorModelType::WheelBasedMobileManipulator)
+        {
+            const int baseInputDim = manipulatorModelInfo_.inputDim - manipulatorModelInfo_.armDim;
+            if (baseInputDim != 2)
+            {
+                throw std::invalid_argument(
+                    "WheelBasedMobileManipulator must expose [v, omega] as two base inputs.");
+            }
+
+            vector_t lowerBound = vector_t::Zero(baseInputDim);
+            vector_t upperBound = vector_t::Zero(baseInputDim);
+            loadData::loadEigenMatrix(
+                taskFile,
+                "jointVelocityLimits.lowerBound.base." +
+                    modelTypeEnumToString(manipulatorModelInfo_.manipulatorModelType),
+                lowerBound);
+            loadData::loadEigenMatrix(
+                taskFile,
+                "jointVelocityLimits.upperBound.base." +
+                    modelTypeEnumToString(manipulatorModelInfo_.manipulatorModelType),
+                upperBound);
+            if (!lowerBound.allFinite() || !upperBound.allFinite() ||
+                (lowerBound.array() >= upperBound.array()).any())
+            {
+                throw std::invalid_argument("Invalid wheel-based base input limits.");
+            }
+
+            auto makeBaseInputConstraint = [&]()
+            {
+                const vector_t e = (vector_t(2 * baseInputDim) << -lowerBound, upperBound).finished();
+                const matrix_t C = matrix_t::Zero(2 * baseInputDim,
+                                                   manipulatorModelInfo_.stateDim);
+                matrix_t D = matrix_t::Zero(2 * baseInputDim,
+                                             manipulatorModelInfo_.inputDim);
+                D.topLeftCorner(baseInputDim, baseInputDim).setIdentity();
+                D.block(baseInputDim, 0, baseInputDim, baseInputDim) =
+                    -matrix_t::Identity(baseInputDim, baseInputDim);
+                return std::make_unique<LinearStateInputConstraint>(e, C, D);
+            };
+
+            scalar_t penaltyScale = 2000.0;
+            scalar_t penaltyStepSize = 0.2;
+            loadData::loadPtreeValue(pt, penaltyScale, "baseInputLimits.scale", false);
+            loadData::loadPtreeValue(pt, penaltyStepSize, "baseInputLimits.stepSize", false);
+            if (!std::isfinite(penaltyScale) || penaltyScale <= 0.0 ||
+                !std::isfinite(penaltyStepSize) || penaltyStepSize <= 0.0 ||
+                penaltyStepSize > 1.0)
+            {
+                throw std::invalid_argument("Invalid baseInputLimits augmented-Lagrangian settings.");
+            }
+
+            // Keep an explicit linear constraint for metrics/constraint-aware solvers, and
+            // provide the DDP-compatible augmented-Lagrangian representation used by SLQ.
+            problem_.inequalityConstraintPtr->add("baseInputLimits", makeBaseInputConstraint());
+            problem_.inequalityLagrangianPtr->add(
+                "baseInputLimits",
+                create(makeBaseInputConstraint(),
+                       augmented::SlacknessSquaredHingePenalty::create(
+                           {penaltyScale, penaltyStepSize})));
+            std::cerr << "[MobileManipulatorInterface] base_input_limits"
+                      << " lower=[" << lowerBound.transpose() << ']'
+                      << " upper=[" << upperBound.transpose() << ']'
+                      << " penalty_scale=" << penaltyScale
+                      << " penalty_step_size=" << penaltyStepSize << std::endl;
+        }
+        else if (activateBaseInputLimits)
+        {
+            throw std::invalid_argument(
+                "baseInputLimits.activate requires a wheel-based mobile manipulator.");
+        }
         // end-effector state constraint
-        problem_.stateSoftConstraintPtr->add("endEffector", getEndEffectorConstraint(
-                                                 *pinocchioInterfacePtr_, taskFile, "endEffector",
-                                                 usePreComputation, libraryFolder, recompileLibraries));
-        problem_.finalSoftConstraintPtr->add("finalEndEffector", getEndEffectorConstraint(
-                                                 *pinocchioInterfacePtr_, taskFile, "finalEndEffector",
-                                                 usePreComputation, libraryFolder, recompileLibraries));
+        auto runningEndEffector = getEndEffectorConstraint(
+            *pinocchioInterfacePtr_, taskFile, "endEffector", usePreComputation,
+            libraryFolder, recompileLibraries);
+        auto finalEndEffector = getEndEffectorConstraint(
+            *pinocchioInterfacePtr_, taskFile, "finalEndEffector", usePreComputation,
+            libraryFolder, recompileLibraries);
+        if (taskConfig_->phaseManagementActive())
+        {
+            runningEndEffector = std::make_unique<SnapshotScaledStateCost>(
+                std::move(runningEndEffector), SnapshotWeight::RunningEndEffector, snapshotStore_);
+            finalEndEffector = std::make_unique<SnapshotScaledStateCost>(
+                std::move(finalEndEffector), SnapshotWeight::FinalEndEffector, snapshotStore_);
+        }
+        problem_.stateSoftConstraintPtr->add("endEffector", std::move(runningEndEffector));
+        problem_.finalSoftConstraintPtr->add("finalEndEffector", std::move(finalEndEffector));
         // self-collision avoidance constraint
         selfCollisionEnabled_ = true;
         loadData::loadPtreeValue(pt, selfCollisionEnabled_, "selfCollision.activate", true);
@@ -310,13 +458,11 @@ namespace ocs2::mobile_manipulator
         std::cerr << "\n #### " << prefix << " Settings: ";
         std::cerr << "\n #### =============================================================================\n";
 
-        // Read dual-arm mode configuration, default to false (single-arm mode)
-        loadData::loadPtreeValue(pt, dual_arm_, prefix + ".dualArmMode", false);
-
         loadData::loadPtreeValue(pt, muPosition, prefix + ".muPosition", true);
         loadData::loadPtreeValue(pt, muOrientation, prefix + ".muOrientation", true);
 
-        std::cerr << " #### Dual arm mode: " << (dual_arm_ ? "enabled" : "disabled") << std::endl;
+        const bool dualArmMode = taskConfig_->dualArmMode;
+        std::cerr << " #### Dual arm mode: " << (dualArmMode ? "enabled" : "disabled") << std::endl;
         std::cerr << " #### =============================================================================\n";
 
         if (referenceManagerPtr_ == nullptr)
@@ -329,7 +475,7 @@ namespace ocs2::mobile_manipulator
         {
             MobileManipulatorPinocchioMapping pinocchioMapping(manipulatorModelInfo_);
 
-            if (dual_arm_)
+            if (dualArmMode)
             {
                 // Dual-arm mode: create kinematics with two end effectors
                 PinocchioEndEffectorKinematics eeKinematics(pinocchioInterface, pinocchioMapping,
@@ -337,20 +483,22 @@ namespace ocs2::mobile_manipulator
                                                                 manipulatorModelInfo_.eeFrame,
                                                                 manipulatorModelInfo_.eeFrame1
                                                             });
-                constraint = std::make_unique<EndEffectorConstraint>(eeKinematics, *referenceManagerPtr_, true);
+                constraint = std::make_unique<EndEffectorConstraint>(
+                    eeKinematics, *referenceManagerPtr_, true, snapshotStore_);
             }
             else
             {
                 PinocchioEndEffectorKinematics eeKinematics(pinocchioInterface, pinocchioMapping,
                                                             {manipulatorModelInfo_.eeFrame});
-                constraint = std::make_unique<EndEffectorConstraint>(eeKinematics, *referenceManagerPtr_, false);
+                constraint = std::make_unique<EndEffectorConstraint>(
+                    eeKinematics, *referenceManagerPtr_, false, snapshotStore_);
             }
         }
         else
         {
             MobileManipulatorPinocchioMappingCppAd pinocchioMappingCppAd(manipulatorModelInfo_);
 
-            if (dual_arm_)
+            if (dualArmMode)
             {
                 // Dual-arm mode: create CppAd kinematics with two end effectors
                 PinocchioEndEffectorKinematicsCppAd eeKinematics(pinocchioInterface, pinocchioMappingCppAd,
@@ -362,7 +510,8 @@ namespace ocs2::mobile_manipulator
                                                                  manipulatorModelInfo_.inputDim,
                                                                  "end_effector_kinematics", libraryFolder,
                                                                  recompileLibraries, false);
-                constraint = std::make_unique<EndEffectorConstraint>(eeKinematics, *referenceManagerPtr_, true);
+                constraint = std::make_unique<EndEffectorConstraint>(
+                    eeKinematics, *referenceManagerPtr_, true, snapshotStore_);
             }
             else
             {
@@ -372,13 +521,14 @@ namespace ocs2::mobile_manipulator
                                                                  manipulatorModelInfo_.inputDim,
                                                                  "end_effector_kinematics", libraryFolder,
                                                                  recompileLibraries, false);
-                constraint = std::make_unique<EndEffectorConstraint>(eeKinematics, *referenceManagerPtr_, false);
+                constraint = std::make_unique<EndEffectorConstraint>(
+                    eeKinematics, *referenceManagerPtr_, false, snapshotStore_);
             }
         }
 
         std::vector<std::unique_ptr<PenaltyBase>> penaltyArray;
 
-        if (dual_arm_)
+        if (dualArmMode)
         {
             // Dual-arm mode: read dual-arm specific configuration, use default if not provided
             scalar_t leftMuPosition = muPosition;
@@ -597,6 +747,18 @@ namespace ocs2::mobile_manipulator
         }
 
         auto boxConstraints = std::make_unique<StateInputSoftBoxConstraint>(stateLimits, inputLimits);
+        executionInputLimits_.lowerInput.resize(inputLimits.size());
+        executionInputLimits_.upperInput.resize(inputLimits.size());
+        for (size_t i=0; i<inputLimits.size(); ++i) {
+            executionInputLimits_.lowerInput(i)=inputLimits[i].lowerBound;
+            executionInputLimits_.upperInput(i)=inputLimits[i].upperBound;
+        }
+        executionInputLimits_.armStateOffset=baseStateDim;
+        executionInputLimits_.armInputOffset=baseInputDim;
+        executionInputLimits_.lowerPosition=model.lowerPositionLimit.tail(armStateDim);
+        executionInputLimits_.upperPosition=model.upperPositionLimit.tail(armStateDim);
+        executionInputLimits_.lowerPosition.array()+=taskConfig_->armMotion.positionMargin;
+        executionInputLimits_.upperPosition.array()-=taskConfig_->armMotion.positionMargin;
         boxConstraints->initializeOffset(0.0, vector_t::Zero(manipulatorModelInfo_.stateDim),
                                          vector_t::Zero(manipulatorModelInfo_.stateDim));
         return boxConstraints;

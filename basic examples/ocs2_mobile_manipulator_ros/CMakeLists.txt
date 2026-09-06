@@ -6,6 +6,12 @@ set(CMAKE_BUILD_TYPE Release)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 set(dependencies
+        base_placement_optimizer
+        geometry_msgs
+        ocs2_mobile_manipulator_msgs
+        ocs2_msgs
+        ocs2_ros_interfaces
+        rclcpp_action
         tf2_ros
         urdf
         kdl_parser
@@ -15,6 +21,12 @@ set(dependencies
 )
 
 find_package(ament_cmake REQUIRED)
+find_package(base_placement_optimizer REQUIRED)
+find_package(geometry_msgs REQUIRED)
+find_package(ocs2_mobile_manipulator_msgs REQUIRED)
+find_package(ocs2_msgs REQUIRED)
+find_package(ocs2_ros_interfaces REQUIRED)
+find_package(rclcpp_action REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(urdf REQUIRED)
 find_package(kdl_parser REQUIRED)
@@ -27,6 +39,8 @@ find_package(ocs2_mobile_manipulator REQUIRED)
 ###########
 
 add_library(${PROJECT_NAME}
+        src/BasePlacementOptimizerActionClient.cpp
+        src/MobileManipulatorTaskActionServer.cpp
         src/MobileManipulatorMpcNode.cpp
 )
 target_include_directories(${PROJECT_NAME}

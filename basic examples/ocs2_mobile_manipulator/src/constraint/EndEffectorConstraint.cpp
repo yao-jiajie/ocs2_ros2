@@ -37,10 +37,12 @@ namespace ocs2::mobile_manipulator
 {
     EndEffectorConstraint::EndEffectorConstraint(const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
                                                  const ReferenceManager& referenceManager,
-                                                 bool dualArmMode)
+                                                 bool dualArmMode,
+                                                 std::shared_ptr<const ReferenceSnapshotStore> snapshotStore)
         : StateConstraint(ConstraintOrder::Linear),
           endEffectorKinematicsPtr_(endEffectorKinematics.clone()),
           referenceManagerPtr_(&referenceManager),
+          snapshotStore_(std::move(snapshotStore)),
           dualArmMode_(dualArmMode)
     {
         if (dualArmMode_) {
@@ -164,6 +166,15 @@ namespace ocs2::mobile_manipulator
 
     auto EndEffectorConstraint::interpolateEndEffectorPose(scalar_t time) const -> std::pair<vector_t, quaternion_t>
     {
+        if (snapshotStore_) {
+            const auto snapshot = snapshotStore_->get();
+            const auto reference = snapshot->endEffectorReferenceAt(time);
+            vector_t position = reference.translation();
+            quaternion_t orientation(reference.linear());
+            orientation.normalize();
+            return {std::move(position), std::move(orientation)};
+        }
+
         const auto& targetTrajectories = referenceManagerPtr_->getTargetTrajectories();
         const auto& timeTrajectory = targetTrajectories.timeTrajectory;
         const auto& stateTrajectory = targetTrajectories.stateTrajectory;
@@ -198,6 +209,14 @@ namespace ocs2::mobile_manipulator
 
     auto EndEffectorConstraint::interpolateLeftArmPose(scalar_t time) const -> std::pair<vector_t, quaternion_t>
     {
+        if (snapshotStore_) {
+            const auto snapshot = snapshotStore_->get();
+            vector_t position = snapshot->taskTarget.leftEe.translation();
+            quaternion_t orientation(snapshot->taskTarget.leftEe.linear());
+            orientation.normalize();
+            return {std::move(position), std::move(orientation)};
+        }
+
         const auto& targetTrajectories = referenceManagerPtr_->getTargetTrajectories();
         const auto& timeTrajectory = targetTrajectories.timeTrajectory;
         const auto& stateTrajectory = targetTrajectories.stateTrajectory;
@@ -234,6 +253,14 @@ namespace ocs2::mobile_manipulator
 
     auto EndEffectorConstraint::interpolateRightArmPose(scalar_t time) const -> std::pair<vector_t, quaternion_t>
     {
+        if (snapshotStore_) {
+            const auto snapshot = snapshotStore_->get();
+            vector_t position = snapshot->taskTarget.rightEe.translation();
+            quaternion_t orientation(snapshot->taskTarget.rightEe.linear());
+            orientation.normalize();
+            return {std::move(position), std::move(orientation)};
+        }
+
         const auto& targetTrajectories = referenceManagerPtr_->getTargetTrajectories();
         const auto& timeTrajectory = targetTrajectories.timeTrajectory;
         const auto& stateTrajectory = targetTrajectories.stateTrajectory;

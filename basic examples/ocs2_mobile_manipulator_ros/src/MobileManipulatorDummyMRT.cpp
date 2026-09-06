@@ -28,15 +28,280 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  ******************************************************************************/
 
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_core/control/ControllerBase.h>
+#include <ocs2_core/misc/LoadData.h>
+#include <ocs2_mobile_manipulator/reference/SimulationTarget.h>
 #include <ocs2_mobile_manipulator_ros/MobileManipulatorDummyVisualization.h>
 #include <ocs2_mpc/SystemObservation.h>
+#include <ocs2_mpc/MrtObserver.h>
 #include <ocs2_ros_interfaces/mrt/MRT_ROS_Dummy_Loop.h>
 #include <ocs2_ros_interfaces/mrt/MRT_ROS_Interface.h>
+
+#include <chrono>
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+#include <boost/property_tree/info_parser.hpp>
 
 #include "rclcpp/rclcpp.hpp"
 
 using namespace ocs2;
 using namespace mobile_manipulator;
+
+namespace {
+
+class InputLimitedController final : public ControllerBase
+{
+public:
+    InputLimitedController(std::unique_ptr<ControllerBase> controller,
+                           vector_t lowerBound, vector_t upperBound)
+        : controller_(std::move(controller)),
+          lowerBound_(std::move(lowerBound)), upperBound_(std::move(upperBound))
+    {
+        if (!controller_) {
+            throw std::invalid_argument("InputLimitedController requires a controller.");
+        }
+    }
+
+    vector_t computeInput(scalar_t time, const vector_t& state) override
+    {
+        vector_t input = controller_->computeInput(time, state);
+        const Eigen::Index limitedDimension = std::min(
+            input.size(), std::min(lowerBound_.size(), upperBound_.size()));
+        input.head(limitedDimension) = input.head(limitedDimension)
+            .cwiseMax(lowerBound_.head(limitedDimension))
+            .cwiseMin(upperBound_.head(limitedDimension));
+        return input;
+    }
+
+    void concatenate(const ControllerBase* other, int index, int length) override
+    {
+        const auto* limitedOther = dynamic_cast<const InputLimitedController*>(other);
+        controller_->concatenate(limitedOther ? limitedOther->controller_.get() : other,
+                                 index, length);
+    }
+
+    int size() const override { return controller_->size(); }
+    ControllerType getType() const override { return controller_->getType(); }
+    void clear() override { controller_->clear(); }
+    bool empty() const override { return controller_->empty(); }
+    InputLimitedController* clone() const override
+    {
+        return new InputLimitedController(
+            std::unique_ptr<ControllerBase>(controller_->clone()), lowerBound_, upperBound_);
+    }
+    void display() const override { controller_->display(); }
+    scalar_array_t controllerEventTimes() const override
+    {
+        return controller_->controllerEventTimes();
+    }
+    void flatten(const scalar_array_t& timeArray,
+                 const std::vector<std::vector<float>*>& flatArray) const override
+    {
+        controller_->flatten(timeArray, flatArray);
+    }
+
+private:
+    std::unique_ptr<ControllerBase> controller_;
+    vector_t lowerBound_;
+    vector_t upperBound_;
+};
+
+class InputLimitMrtObserver final : public MrtObserver
+{
+public:
+    InputLimitMrtObserver(vector_t lowerBound, vector_t upperBound)
+        : lowerBound_(std::move(lowerBound)), upperBound_(std::move(upperBound)) {}
+
+    void modifyActiveSolution(const CommandData&, PrimalSolution& solution) override
+    {
+        apply(solution);
+    }
+
+    void modifyBufferedSolution(const CommandData&, PrimalSolution& solution) override
+    {
+        apply(solution);
+    }
+
+private:
+    void apply(PrimalSolution& solution) const
+    {
+        for (auto& input : solution.inputTrajectory_) {
+            const Eigen::Index limitedDimension = std::min(
+                input.size(), std::min(lowerBound_.size(), upperBound_.size()));
+            input.head(limitedDimension) = input.head(limitedDimension)
+                .cwiseMax(lowerBound_.head(limitedDimension))
+                .cwiseMin(upperBound_.head(limitedDimension));
+        }
+        if (solution.controllerPtr_ &&
+            dynamic_cast<InputLimitedController*>(solution.controllerPtr_.get()) == nullptr) {
+            solution.controllerPtr_ = std::make_unique<InputLimitedController>(
+                std::move(solution.controllerPtr_), lowerBound_, upperBound_);
+        }
+    }
+
+    vector_t lowerBound_;
+    vector_t upperBound_;
+};
+
+std::string timestampForFileName()
+{
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t time = std::chrono::system_clock::to_time_t(now);
+    std::tm localTime{};
+    localtime_r(&time, &localTime);
+    std::ostringstream stream;
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now.time_since_epoch()) % 1000;
+    stream << std::put_time(&localTime, "%Y%m%d_%H%M%S")
+           << '_' << std::setfill('0') << std::setw(3) << milliseconds.count();
+    return stream.str();
+}
+
+class NullStreamBuffer final : public std::streambuf
+{
+protected:
+    int overflow(int character) override
+    {
+        return traits_type::not_eof(character);
+    }
+};
+
+class ScopedCoutSilencer final
+{
+public:
+    ScopedCoutSilencer() : originalBuffer_(std::cout.rdbuf(&nullBuffer_)) {}
+    ~ScopedCoutSilencer() { std::cout.rdbuf(originalBuffer_); }
+
+    ScopedCoutSilencer(const ScopedCoutSilencer&) = delete;
+    ScopedCoutSilencer& operator=(const ScopedCoutSilencer&) = delete;
+
+private:
+    NullStreamBuffer nullBuffer_;
+    std::streambuf* originalBuffer_;
+};
+
+class MobileManipulatorDataLogger final : public DummyObserver
+{
+public:
+    MobileManipulatorDataLogger(const std::filesystem::path& logDirectory,
+                                size_t stateDim, size_t inputDim, size_t targetDim,
+                                rclcpp::Logger logger)
+        : stateDim_(stateDim), inputDim_(inputDim), targetDim_(targetDim),
+          logger_(std::move(logger))
+    {
+        std::error_code error;
+        std::filesystem::create_directories(logDirectory, error);
+        if (error) {
+            RCLCPP_WARN(logger_, "Runtime data logging disabled: cannot create %s: %s",
+                        logDirectory.c_str(), error.message().c_str());
+            return;
+        }
+        logFile_ = logDirectory / ("trajectory_" + timestampForFileName() + ".csv");
+        stream_.open(logFile_);
+        if (!stream_) {
+            RCLCPP_WARN(logger_, "Runtime data logging disabled: cannot open %s",
+                        logFile_.c_str());
+            return;
+        }
+        enabled_ = true;
+        stream_ << std::setprecision(17);
+        stream_ << "time,mode";
+        appendColumnNames("state", stateDim_);
+        appendColumnNames("input", inputDim_);
+        appendColumnNames("raw_policy_input", inputDim_);
+        appendColumnNames("target", targetDim_);
+        appendColumnNames("planned_terminal_state", stateDim_);
+        stream_ << '\n';
+        stream_.flush();
+        RCLCPP_INFO(logger_, "Runtime data log: %s", logFile_.c_str());
+    }
+
+    ~MobileManipulatorDataLogger() override
+    {
+        if (!enabled_) {
+            return;
+        }
+        stream_.flush();
+        RCLCPP_INFO(logger_, "Runtime data log complete: %s (%zu samples)",
+                    logFile_.c_str(), sampleCount_);
+    }
+
+    void update(const SystemObservation& observation,
+                const PrimalSolution& primalSolution,
+                const CommandData& command) override
+    {
+        if (!enabled_) {
+            return;
+        }
+        stream_ << observation.time << ',' << observation.mode;
+        appendVector(observation.state, stateDim_);
+        appendVector(observation.input, inputDim_);
+        const auto* guarded = dynamic_cast<const JointInputLimitedController*>(primalSolution.controllerPtr_.get());
+        if (guarded) appendVector(guarded->rawInput(observation.time, observation.state), inputDim_);
+        else appendMissing(inputDim_);
+
+        if (!command.mpcTargetTrajectories_.empty()) {
+            appendVector(command.mpcTargetTrajectories_.stateTrajectory.back(), targetDim_);
+        } else {
+            appendMissing(targetDim_);
+        }
+
+        if (!primalSolution.stateTrajectory_.empty()) {
+            appendVector(primalSolution.stateTrajectory_.back(), stateDim_);
+        } else {
+            appendMissing(stateDim_);
+        }
+        stream_ << '\n';
+
+        ++sampleCount_;
+        if (sampleCount_ % 100 == 0) {
+            stream_.flush();
+        }
+    }
+
+private:
+    void appendColumnNames(const std::string& prefix, size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            stream_ << ',' << prefix << '_' << i;
+        }
+    }
+
+    void appendVector(const vector_t& vector, size_t expectedSize)
+    {
+        for (size_t i = 0; i < expectedSize; ++i) {
+            if (i < static_cast<size_t>(vector.size())) {
+                stream_ << ',' << vector(static_cast<Eigen::Index>(i));
+            } else {
+                stream_ << ",nan";
+            }
+        }
+    }
+
+    void appendMissing(size_t count)
+    {
+        for (size_t i = 0; i < count; ++i) {
+            stream_ << ",nan";
+        }
+    }
+
+    size_t stateDim_;
+    size_t inputDim_;
+    size_t targetDim_;
+    rclcpp::Logger logger_;
+    std::filesystem::path logFile_;
+    std::ofstream stream_;
+    bool enabled_ = false;
+    size_t sampleCount_ = 0;
+};
+
+}  // namespace
 
 int main(int argc, char** argv)
 {
@@ -53,6 +318,12 @@ int main(int argc, char** argv)
     std::string taskFile = node->get_parameter("taskFile").as_string();
     std::string libFolder = node->get_parameter("libFolder").as_string();
     std::string urdfFile = node->get_parameter("urdfFile").as_string();
+    const bool enableDataLogging =
+        node->get_parameter_or("enableDataLogging", false);
+    const std::string logDirectory = node->get_parameter_or(
+        "logDirectory", std::string("/tmp/ocs2_mobile_manipulator"));
+    const bool verboseLoopOutput =
+        node->get_parameter_or("verboseLoopOutput", false);
     std::cerr << "Loading task file: " << taskFile << std::endl;
     std::cerr << "Loading library folder: " << libFolder << std::endl;
     std::cerr << "Loading urdf file: " << urdfFile << std::endl;
@@ -62,6 +333,25 @@ int main(int argc, char** argv)
     // MRT
     MRT_ROS_Interface mrt(robotName);
     mrt.initRollout(&interface.getRollout());
+    boost::property_tree::ptree taskTree;
+    boost::property_tree::read_info(taskFile, taskTree);
+    if (interface.getRobotTaskConfig().armMotion.activate) {
+        mrt.addMrtObserver(std::make_shared<JointInputLimitMrtObserver>(interface.getExecutionInputLimits()));
+        RCLCPP_INFO(node->get_logger(), "Executed base/arm velocity and arm position boundary limits enabled.");
+    } else if (taskTree.get<bool>("baseInputLimits.activate", false)) {
+        vector_t lowerBound = vector_t::Zero(2);
+        vector_t upperBound = vector_t::Zero(2);
+        const std::string modelName = modelTypeEnumToString(
+            interface.getManipulatorModelInfo().manipulatorModelType);
+        loadData::loadEigenMatrix(
+            taskFile, "jointVelocityLimits.lowerBound.base." + modelName, lowerBound);
+        loadData::loadEigenMatrix(
+            taskFile, "jointVelocityLimits.upperBound.base." + modelName, upperBound);
+        mrt.addMrtObserver(std::make_shared<InputLimitMrtObserver>(lowerBound, upperBound));
+        RCLCPP_INFO(node->get_logger(),
+                    "Strict executed base-input limits enabled: lower=[%.3f %.3f], upper=[%.3f %.3f]",
+                    lowerBound(0), lowerBound(1), upperBound(0), upperBound(1));
+    }
     mrt.launchNodes(node);
 
     // Visualization
@@ -72,7 +362,21 @@ int main(int argc, char** argv)
     // Dummy MRT
     MRT_ROS_Dummy_Loop dummy(mrt, interface.mpcSettings().mrtDesiredFrequency_,
                              interface.mpcSettings().mpcDesiredFrequency_);
-    dummy.subscribeObservers({dummyVisualization});
+    std::vector<std::shared_ptr<DummyObserver>> observers{dummyVisualization};
+    std::shared_ptr<MobileManipulatorDataLogger> dataLogger;
+    if (enableDataLogging) {
+        const size_t targetDim = interface.isDualArm() ? 14 : 7;
+        dataLogger = std::make_shared<MobileManipulatorDataLogger>(
+            logDirectory,
+            interface.getManipulatorModelInfo().stateDim,
+            interface.getManipulatorModelInfo().inputDim,
+            targetDim,
+            node->get_logger());
+        observers.emplace_back(dataLogger);
+    } else {
+        RCLCPP_INFO(node->get_logger(), "Runtime data logging is disabled.");
+    }
+    dummy.subscribeObservers(observers);
 
     // initial state
     SystemObservation initObservation;
@@ -82,7 +386,7 @@ int main(int argc, char** argv)
 
     // initial command
     vector_t initTarget;
-    if (interface.dual_arm_)
+    if (interface.isDualArm())
     {
         initTarget.resize(14);
         // First arm target: (0.0, 0.5, 1.0)
@@ -96,8 +400,31 @@ int main(int argc, char** argv)
     else
     {
         initTarget.resize(7);
-        initTarget.head(3) << 1, 0, 1;
-        initTarget.tail(4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
+        if (interface.getRobotTaskConfig().phaseManagementActive())
+        {
+            const auto simulationTarget =
+                mobile_manipulator::loadSimulationTarget(taskFile);
+            if (!simulationTarget) {
+                throw std::runtime_error(
+                    "Phase management is active but simulation EE target is invalid.");
+            }
+            initTarget.head(3) = simulationTarget->position;
+            initTarget.tail(4) = simulationTarget->orientation.coeffs();
+            RCLCPP_INFO(node->get_logger(),
+                        "simulation_ee_target mode=%s frame_id=%s "
+                        "target_position=[%.12f %.12f %.12f] "
+                        "target_quaternion=[%.12f %.12f %.12f %.12f] source=dummy_mrt",
+                        simulationTarget->placementMode.c_str(), simulationTarget->frameId.c_str(),
+                        simulationTarget->position.x(), simulationTarget->position.y(),
+                        simulationTarget->position.z(), simulationTarget->orientation.x(),
+                        simulationTarget->orientation.y(), simulationTarget->orientation.z(),
+                        simulationTarget->orientation.w());
+        }
+        else
+        {
+            initTarget.head(3) << 1, 0, 1;
+            initTarget.tail(4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
+        }
     }
     const vector_t zeroInput =
         vector_t::Zero(interface.getManipulatorModelInfo().inputDim);
@@ -105,7 +432,12 @@ int main(int argc, char** argv)
                                                     {initTarget}, {zeroInput});
 
     // Run dummy (loops while ros is ok)
-    dummy.run(initObservation, initTargetTrajectories);
+    if (verboseLoopOutput) {
+        dummy.run(initObservation, initTargetTrajectories);
+    } else {
+        ScopedCoutSilencer silenceLoopOutput;
+        dummy.run(initObservation, initTargetTrajectories);
+    }
 
     // Successful exit
     return 0;

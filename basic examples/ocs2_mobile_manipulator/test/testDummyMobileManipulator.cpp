@@ -313,9 +313,12 @@ INSTANTIATE_TEST_CASE_P(
         std::make_tuple("pr2/task.info", "pr2", "pr2/urdf/pr2.urdf",
             vector3_t(-0.5, -0.8, 0.6), quaternion_t(0.33, 0.0, 0.0, 0.95)),
         // ridgeback with ur5: SE(2) + 6-Dof arm
+        // This goal is generated from base pose [-0.2, 0, 0] and FK(q_ready),
+        // matching the fixed-operation-offset assumption of the staged V1 controller.
         std::make_tuple("ridgeback_ur5/task.info", "ridgeback_ur5",
             "ridgeback_ur5/urdf/ridgeback_ur5.urdf",
-            vector3_t(-0.5, -0.8, 0.6), quaternion_t(0.33, 0.0, 0.0, 0.95))
+            vector3_t(-0.76401562, 0.22958525, 0.42246462),
+            quaternion_t(-0.43582490, -0.49818999, 0.67343751, 0.32915850))
     ),
     [](const testing::TestParamInfo<DummyMobileManipulatorParametersTests::ParamType>& info) {
     /* returns test name for gtest summary */

@@ -243,6 +243,26 @@ TEST_F(TestEndEffectorKinematics, testOrientationError_zeroError) {
   EXPECT_TRUE(eeOrientationErrorAd.norm() < 1e-9);
 }
 
+TEST_F(TestEndEffectorKinematics, testOrientationErrorEquivalentQuaternionSign) {
+  const auto& model = pinocchioInterfacePtr->getModel();
+  auto& data = pinocchioInterfacePtr->getData();
+  pinocchio::forwardKinematics(model, data, q);
+  pinocchio::updateFramePlacements(model, data);
+  const auto frameId = model.getBodyId("WRIST_2");
+  const quaternion_t reference = ocs2::matrixToQuaternion(data.oMf[frameId].rotation());
+  quaternion_t equivalentReference = reference;
+  equivalentReference.coeffs() *= -1.0;
+  eeKinematicsPtr->setPinocchioInterface(*pinocchioInterfacePtr);
+
+  const auto error = eeKinematicsPtr->getOrientationError(x, {reference})[0];
+  const auto equivalentError = eeKinematicsPtr->getOrientationError(x, {equivalentReference})[0];
+  const auto equivalentErrorAd = eeKinematicsCppAdPtr->getOrientationError(x, {equivalentReference})[0];
+
+  EXPECT_TRUE(error.norm() < 1e-9);
+  EXPECT_TRUE(equivalentError.norm() < 1e-9);
+  EXPECT_TRUE(equivalentErrorAd.norm() < 1e-9);
+}
+
 TEST_F(TestEndEffectorKinematics, testClone) {
   const auto& model = pinocchioInterfacePtr->getModel();
   auto& data = pinocchioInterfacePtr->getData();

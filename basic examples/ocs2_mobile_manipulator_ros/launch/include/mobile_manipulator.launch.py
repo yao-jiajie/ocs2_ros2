@@ -48,6 +48,31 @@ def generate_launch_description():
             default_value='false'
         ),
         DeclareLaunchArgument(
+            name='dummyInTerminal',
+            default_value='false',
+            description='Launch the dummy MRT node in a separate terminal'
+        ),
+        DeclareLaunchArgument(
+            name='enableDataLogging',
+            default_value='false',
+            description='Write MRT state, input, target, and planned terminal state to CSV'
+        ),
+        DeclareLaunchArgument(
+            name='logDirectory',
+            default_value=os.path.expanduser('~/.ros/ocs2_mobile_manipulator'),
+            description='Directory for timestamped runtime CSV files'
+        ),
+        DeclareLaunchArgument(
+            name='verboseLoopOutput',
+            default_value='false',
+            description='Print every MRT simulation step to the console'
+        ),
+        DeclareLaunchArgument(
+            name='enableBasePlacementOptimizer',
+            default_value='true',
+            description='Enable optimizer process/client for task files using mode=optimizer'
+        ),
+        DeclareLaunchArgument(
             name='enableJoystick',
             default_value='false',
             description='Whether to enable joystick control'
@@ -56,6 +81,21 @@ def generate_launch_description():
             name='enableAutoPosition',
             default_value='false',
             description='Whether to enable automatic marker position updates'
+        ),
+        DeclareLaunchArgument(
+            name='taskActionTimeout',
+            default_value='120.0',
+            description='Task-level ExecuteMobileManipulation timeout in seconds'
+        ),
+        DeclareLaunchArgument(
+            name='taskEePositionTolerance',
+            default_value='0.05',
+            description='Task-level end-effector position completion tolerance in meters'
+        ),
+        DeclareLaunchArgument(
+            name='taskEeOrientationTolerance',
+            default_value='0.10',
+            description='Task-level end-effector orientation completion tolerance in radians'
         ),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(
@@ -69,11 +109,11 @@ def generate_launch_description():
         ),
         Node(
             package='ocs2_mobile_manipulator_ros',
-            executable='mobile_manipulator_mpc',
+            executable='mobile_manipulator_mpc_node',
             name='mobile_manipulator_mpc',
             prefix=prefix,
             condition=IfCondition(LaunchConfiguration("debug")),
-            output='screen',
+            output='both',
             parameters=[
                 {
                     'taskFile': LaunchConfiguration('taskFile')
@@ -83,6 +123,18 @@ def generate_launch_description():
                 },
                 {
                     'libFolder': LaunchConfiguration('libFolder')
+                },
+                {
+                    'enableBasePlacementOptimizer': LaunchConfiguration('enableBasePlacementOptimizer')
+                },
+                {
+                    'taskActionTimeout': LaunchConfiguration('taskActionTimeout')
+                },
+                {
+                    'taskEePositionTolerance': LaunchConfiguration('taskEePositionTolerance')
+                },
+                {
+                    'taskEeOrientationTolerance': LaunchConfiguration('taskEeOrientationTolerance')
                 }
             ]
         ),
@@ -91,7 +143,7 @@ def generate_launch_description():
             executable='mobile_manipulator_mpc_node',
             name='mobile_manipulator_mpc',
             condition=UnlessCondition(LaunchConfiguration("debug")),
-            output='screen',
+            output='both',
             parameters=[
                 {
                     'taskFile': LaunchConfiguration('taskFile')
@@ -101,6 +153,18 @@ def generate_launch_description():
                 },
                 {
                     'libFolder': LaunchConfiguration('libFolder')
+                },
+                {
+                    'enableBasePlacementOptimizer': LaunchConfiguration('enableBasePlacementOptimizer')
+                },
+                {
+                    'taskActionTimeout': LaunchConfiguration('taskActionTimeout')
+                },
+                {
+                    'taskEePositionTolerance': LaunchConfiguration('taskEePositionTolerance')
+                },
+                {
+                    'taskEeOrientationTolerance': LaunchConfiguration('taskEeOrientationTolerance')
                 }
             ]
         ),
@@ -109,7 +173,8 @@ def generate_launch_description():
             executable='mobile_manipulator_dummy_mrt_node',
             name='mobile_manipulator_dummy_mrt_node',
             prefix=prefix,
-            output='screen',
+            condition=IfCondition(LaunchConfiguration('dummyInTerminal')),
+            output='both',
             parameters=[
                 {
                     'taskFile': LaunchConfiguration('taskFile')
@@ -119,7 +184,31 @@ def generate_launch_description():
                 },
                 {
                     'libFolder': LaunchConfiguration('libFolder')
+                },
+                {
+                    'enableDataLogging': LaunchConfiguration('enableDataLogging')
+                },
+                {
+                    'logDirectory': LaunchConfiguration('logDirectory')
+                },
+                {
+                    'verboseLoopOutput': LaunchConfiguration('verboseLoopOutput')
                 }
+            ]
+        ),
+        Node(
+            package='ocs2_mobile_manipulator_ros',
+            executable='mobile_manipulator_dummy_mrt_node',
+            name='mobile_manipulator_dummy_mrt_node',
+            condition=UnlessCondition(LaunchConfiguration('dummyInTerminal')),
+            output='both',
+            parameters=[
+                {'taskFile': LaunchConfiguration('taskFile')},
+                {'urdfFile': LaunchConfiguration('urdfFile')},
+                {'libFolder': LaunchConfiguration('libFolder')},
+                {'enableDataLogging': LaunchConfiguration('enableDataLogging')},
+                {'logDirectory': LaunchConfiguration('logDirectory')},
+                {'verboseLoopOutput': LaunchConfiguration('verboseLoopOutput')}
             ]
         ),
         Node(
@@ -138,6 +227,6 @@ def generate_launch_description():
                     'enableAutoPosition': LaunchConfiguration('enableAutoPosition')
                 },
             ],
-            output='screen',
+            output='both',
         )
     ])

@@ -151,6 +151,12 @@ namespace ocs2::mobile_manipulator
         const Eigen::Quaternion<scalar_t> q_world_base =
             getBaseOrientation(observation.state, modelInfo_);
 
+        baseHistory_.push_back(ros_msg_helpers::getPointMsg(r_world_base));
+        constexpr size_t maxHistorySamples = 2000;
+        if (baseHistory_.size() > maxHistorySamples) {
+            baseHistory_.pop_front();
+        }
+
         geometry_msgs::msg::TransformStamped base_tf;
         base_tf.header.stamp = timeStamp;
         base_tf.header.frame_id = "world";
@@ -162,7 +168,7 @@ namespace ocs2::mobile_manipulator
         // publish joints transforms
         const auto j_arm = getArmJointAngles(observation.state, modelInfo_);
         sensor_msgs::msg::JointState joint_state;
-        joint_state.header.stamp = node_->get_clock()->now();
+        joint_state.header.stamp = timeStamp;
         const auto dofNames_count = modelInfo_.dofNames.size();
         const auto joint_count = dofNames_count + removeJointNames_.size();
         joint_state.name.resize(joint_count);
@@ -188,12 +194,22 @@ namespace ocs2::mobile_manipulator
         const rclcpp::Time& timeStamp,
         const TargetTrajectories& targetTrajectories)
     {
+        if (targetTrajectories.empty() ||
+            targetTrajectories.stateTrajectory.back().size() < 7) {
+            return;
+        }
+
         // publish command transform
         const Eigen::Vector3d eeDesiredPosition =
             targetTrajectories.stateTrajectory.back().head(3);
         Eigen::Quaterniond eeDesiredOrientation;
         eeDesiredOrientation.coeffs() =
-            targetTrajectories.stateTrajectory.back().tail(4);
+            targetTrajectories.stateTrajectory.back().segment<4>(3);
+        if (!eeDesiredPosition.allFinite() || !eeDesiredOrientation.coeffs().allFinite() ||
+            eeDesiredOrientation.norm() < 1e-9) {
+            return;
+        }
+        eeDesiredOrientation.normalize();
         geometry_msgs::msg::TransformStamped command_tf;
         command_tf.header.stamp = timeStamp;
         command_tf.header.frame_id = "world";
@@ -209,12 +225,30 @@ namespace ocs2::mobile_manipulator
     void MobileManipulatorDummyVisualization::publishOptimizedTrajectory(
         const rclcpp::Time& timeStamp, const PrimalSolution& policy)
     {
-        const scalar_t TRAJECTORYLINEWIDTH = 0.005;
+        // The default 5 mm line is difficult to see against the robot meshes
+        // in RViz.  Keep the path lightweight, but make it readable at the
+        // default camera distance.
+        const scalar_t TRAJECTORYLINEWIDTH = 0.012;
+        constexpr size_t maxBasePoseMarkers = 24;
         const std::array<scalar_t, 3> red{0.6350, 0.0780, 0.1840};
+        const std::array<scalar_t, 3> green{0.16, 0.60, 0.24};
         const std::array<scalar_t, 3> blue{0, 0.4470, 0.7410};
         const auto& mpcStateTrajectory = policy.stateTrajectory_;
 
         visualization_msgs::msg::MarkerArray markerArray;
+
+        if (mpcStateTrajectory.empty()) {
+            // Do not publish an empty line while the first MPC policy is pending.
+            // RViz keeps the last valid marker, so explicitly delete stale paths.
+            visualization_msgs::msg::Marker clear;
+            clear.action = visualization_msgs::msg::Marker::DELETEALL;
+            clear.header = ros_msg_helpers::getHeaderMsg("world", timeStamp);
+            markerArray.markers.push_back(std::move(clear));
+            stateOptimizedPublisher_->publish(markerArray);
+            stateOptimizedPosePublisher_->publish(
+                geometry_msgs::msg::PoseArray());
+            return;
+        }
 
         // Base trajectory
         std::vector<geometry_msgs::msg::Point> baseTrajectory;
@@ -228,12 +262,21 @@ namespace ocs2::mobile_manipulator
 
         std::vector<geometry_msgs::msg::Point> endEffectorTrajectory;
         endEffectorTrajectory.reserve(mpcStateTrajectory.size());
+        const size_t poseStride = std::max<size_t>(
+            1, (mpcStateTrajectory.size() + maxBasePoseMarkers - 1) / maxBasePoseMarkers);
         std::for_each(mpcStateTrajectory.begin(), mpcStateTrajectory.end(),
                       [&](const Eigen::VectorXd& state)
                       {
-                          pinocchio::forwardKinematics(model, data, state);
+                          const vector_t q = pinocchioMapping_.getPinocchioJointPosition(state);
+                          if (q.size() != model.nq || !q.allFinite()) {
+                              return;
+                          }
+                          pinocchio::forwardKinematics(model, data, q);
                           pinocchio::updateFramePlacements(model, data);
-                          const auto eeIndex = model.getBodyId(modelInfo_.eeFrame);
+                          const auto eeIndex = model.getFrameId(modelInfo_.eeFrame);
+                          if (eeIndex >= model.nframes) {
+                              return;
+                          }
                           const vector_t eePosition = data.oMf[eeIndex].translation();
                           endEffectorTrajectory.push_back(
                               ros_msg_helpers::getPointMsg(eePosition));
@@ -241,7 +284,7 @@ namespace ocs2::mobile_manipulator
 
         markerArray.markers.emplace_back(ros_msg_helpers::getLineMsg(
             std::move(endEffectorTrajectory), blue, TRAJECTORYLINEWIDTH));
-        markerArray.markers.back().ns = "EE Trajectory";
+        markerArray.markers.back().ns = "MPC EE Prediction";
 
         // Extract base pose from state
         std::for_each(mpcStateTrajectory.begin(), mpcStateTrajectory.end(),
@@ -258,12 +301,23 @@ namespace ocs2::mobile_manipulator
                           pose.orientation =
                               ros_msg_helpers::getOrientationMsg(q_world_base);
                           baseTrajectory.push_back(pose.position);
-                          poseArray.poses.push_back(std::move(pose));
+                          const size_t index = baseTrajectory.size() - 1;
+                          if (index % poseStride == 0 || index + 1 == mpcStateTrajectory.size()) {
+                              poseArray.poses.push_back(std::move(pose));
+                          }
                       });
 
         markerArray.markers.emplace_back(ros_msg_helpers::getLineMsg(
             std::move(baseTrajectory), red, TRAJECTORYLINEWIDTH));
-        markerArray.markers.back().ns = "Base Trajectory";
+        markerArray.markers.back().ns = "MPC Base Prediction";
+
+        if (baseHistory_.size() >= 2) {
+            std::vector<geometry_msgs::msg::Point> actualBaseTrajectory(
+                baseHistory_.begin(), baseHistory_.end());
+            markerArray.markers.emplace_back(ros_msg_helpers::getLineMsg(
+                std::move(actualBaseTrajectory), green, TRAJECTORYLINEWIDTH * 1.5));
+            markerArray.markers.back().ns = "Actual Base History";
+        }
 
         assignHeader(markerArray.markers.begin(), markerArray.markers.end(),
                      ros_msg_helpers::getHeaderMsg("world", timeStamp));

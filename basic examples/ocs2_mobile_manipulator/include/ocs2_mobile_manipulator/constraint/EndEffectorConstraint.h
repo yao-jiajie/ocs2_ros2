@@ -37,6 +37,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_core/constraint/StateConstraint.h>
 #include <ocs2_oc/synchronized_module/ReferenceManager.h>
 
+#include "ocs2_mobile_manipulator/reference/MobileManipulatorReference.h"
+
 namespace ocs2::mobile_manipulator
 {
     class EndEffectorConstraint final : public StateConstraint
@@ -47,12 +49,14 @@ namespace ocs2::mobile_manipulator
 
         EndEffectorConstraint(const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
                               const ReferenceManager& referenceManager,
-                              bool dualArmMode = false);
+                              bool dualArmMode = false,
+                              std::shared_ptr<const ReferenceSnapshotStore> snapshotStore = nullptr);
         ~EndEffectorConstraint() override = default;
 
         EndEffectorConstraint* clone() const override
         {
-            return new EndEffectorConstraint(*endEffectorKinematicsPtr_, *referenceManagerPtr_, dualArmMode_);
+            return new EndEffectorConstraint(*endEffectorKinematicsPtr_, *referenceManagerPtr_,
+                                             dualArmMode_, snapshotStore_);
         }
 
         size_t getNumConstraints(scalar_t time) const override;
@@ -77,6 +81,10 @@ namespace ocs2::mobile_manipulator
         quaternion_t eeDesiredOrientation_;
         std::unique_ptr<EndEffectorKinematics<scalar_t>> endEffectorKinematicsPtr_;
         const ReferenceManager* referenceManagerPtr_;
+        // In staged mode, use the solve-level immutable target instead of the
+        // mutable ReferenceManager trajectory. This keeps target and phase
+        // weights on one generation for every cost clone.
+        std::shared_ptr<const ReferenceSnapshotStore> snapshotStore_;
         
         // Dual-arm mode flag
         bool dualArmMode_;

@@ -31,12 +31,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <ocs2_mobile_manipulator/ManipulatorModelInfo.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_mobile_manipulator/MobileManipulatorPinocchioMapping.h>
 #include <ocs2_ros_interfaces/mrt/DummyObserver.h>
 #include <ocs2_self_collision_visualization/GeometryInterfaceVisualization.h>
 #include <tf2_ros/transform_broadcaster.h>
 
 #include <geometry_msgs/msg/pose_array.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
+
+#include <deque>
 
 namespace ocs2::mobile_manipulator
 {
@@ -49,6 +52,7 @@ namespace ocs2::mobile_manipulator
             : node_(node),
               pinocchioInterface_(interface.getPinocchioInterface()),
               modelInfo_(interface.getManipulatorModelInfo()),
+              pinocchioMapping_(modelInfo_),
               tfBroadcaster_(node)
         {
             launchVisualizerNode();
@@ -73,6 +77,7 @@ namespace ocs2::mobile_manipulator
         rclcpp::Node::SharedPtr node_;
         PinocchioInterface pinocchioInterface_;
         const ManipulatorModelInfo modelInfo_;
+        MobileManipulatorPinocchioMapping pinocchioMapping_;
         std::vector<std::string> removeJointNames_;
 
         rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr jointPublisher_;
@@ -84,5 +89,10 @@ namespace ocs2::mobile_manipulator
         stateOptimizedPosePublisher_;
 
         std::unique_ptr<GeometryInterfaceVisualization> geometryVisualization_;
+
+        // The MPC line is a rolling prediction and can move backward as the
+        // horizon is replanned. Keep a separate measured path for judging the
+        // actual simulated base motion.
+        std::deque<geometry_msgs::msg::Point> baseHistory_;
     };
 }

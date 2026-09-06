@@ -319,7 +319,22 @@ namespace ocs2
             const ad_quaternion_t eeOrientation = matrixToQuaternion(data.oMf[frameId].rotation());
             ad_quaternion_t eeReferenceOrientation;
             eeReferenceOrientation.coeffs() = params.segment<4>(4 * i);
-            errors.segment<3>(3 * i) = quaternionDistance(eeOrientation, eeReferenceOrientation);
+
+            // Keep the measured quaternion on the same hemisphere as the
+            // reference.  matrixToQuaternion() has branch-dependent signs,
+            // while quaternionDistance() is sign-sensitive.  CondExp keeps
+            // this piecewise alignment differentiable for CppAD away from the
+            // unavoidable dot-product-zero boundary.
+            const ad_scalar_t dot = eeOrientation.coeffs().dot(eeReferenceOrientation.coeffs());
+            ad_quaternion_t alignedOrientation;
+            for (int coefficient = 0; coefficient < 4; ++coefficient)
+            {
+                alignedOrientation.coeffs()(coefficient) =
+                    CppAD::CondExpLt(dot, ad_scalar_t(0.0),
+                                     -eeOrientation.coeffs()(coefficient),
+                                     eeOrientation.coeffs()(coefficient));
+            }
+            errors.segment<3>(3 * i) = quaternionDistance(alignedOrientation, eeReferenceOrientation);
         }
         return errors;
     }

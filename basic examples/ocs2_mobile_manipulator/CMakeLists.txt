@@ -34,10 +34,22 @@ add_library(${PROJECT_NAME}
         src/MobileManipulatorPinocchioMapping.cpp
         src/constraint/EndEffectorConstraint.cpp
         src/constraint/BodyRelativeConstraint.cpp
+        src/cost/BaseTrackingCost.cpp
+        src/cost/ReadyPostureCost.cpp
+        src/cost/SnapshotScaledStateCost.cpp
         src/dynamics/WheelBasedMobileManipulatorDynamics.cpp
         src/dynamics/DefaultManipulatorDynamics.cpp
         src/dynamics/FloatingArmManipulatorDynamics.cpp
         src/dynamics/FullyActuatedFloatingArmManipulatorDynamics.cpp
+        src/model/RobotTaskConfig.cpp
+        src/BaseReferenceGenerator.cpp
+        src/reference/BasePlacementPlanner.cpp
+        src/reference/PhaseManager.cpp
+        src/reference/ArmReferencePlanner.cpp
+        src/reference/PredictionHorizonSchedule.cpp
+        src/reference/SimulationTarget.cpp
+        src/reference/YawReference.cpp
+        src/reference/MobileManipulatorReferenceManager.cpp
         src/MobileManipulatorInterface.cpp
 )
 
@@ -70,6 +82,11 @@ install(
         DESTINATION share/${PROJECT_NAME}/
 )
 
+install(
+        DIRECTORY docs
+        DESTINATION share/${PROJECT_NAME}/
+)
+
 ament_export_dependencies(${dependencies})
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 
@@ -86,6 +103,10 @@ if (BUILD_TESTING)
             test/testSelfCollision.cpp
             test/testEndEffectorConstraint.cpp
             test/testDummyMobileManipulator.cpp
+            test/testPhaseManagement.cpp
+            test/testPredictionHorizonScheduling.cpp
+            test/testSimulationTarget.cpp
+            test/testArmReference.cpp
     )
     target_include_directories(${PROJECT_NAME}_test PRIVATE
             test/include
@@ -94,6 +115,38 @@ if (BUILD_TESTING)
     ament_target_dependencies(${PROJECT_NAME}_test ${dependencies} ocs2_robotic_assets)
     target_link_libraries(${PROJECT_NAME}_test ${PROJECT_NAME})
     target_compile_options(${PROJECT_NAME}_test PRIVATE ${FLAGS})
+    set_tests_properties(${PROJECT_NAME}_test PROPERTIES TIMEOUT 180)
+
+    ament_add_gtest(${PROJECT_NAME}_optimizer_simulation_test
+            test/testOptimizerSimulation.cpp
+    )
+    target_include_directories(${PROJECT_NAME}_optimizer_simulation_test PRIVATE
+            ${PROJECT_BINARY_DIR}/include
+    )
+    ament_target_dependencies(${PROJECT_NAME}_optimizer_simulation_test
+            ${dependencies} ocs2_robotic_assets
+    )
+    target_link_libraries(${PROJECT_NAME}_optimizer_simulation_test ${PROJECT_NAME})
+    target_compile_options(${PROJECT_NAME}_optimizer_simulation_test PRIVATE ${FLAGS})
+    set_tests_properties(${PROJECT_NAME}_optimizer_simulation_test PROPERTIES TIMEOUT 120)
+
+    ament_add_gtest(${PROJECT_NAME}_grwv_test
+            test/testGrwvModel.cpp
+    )
+    target_include_directories(${PROJECT_NAME}_grwv_test PRIVATE
+            ${PROJECT_BINARY_DIR}/include
+    )
+    ament_target_dependencies(${PROJECT_NAME}_grwv_test ${dependencies} ocs2_robotic_assets)
+    target_link_libraries(${PROJECT_NAME}_grwv_test ${PROJECT_NAME})
+
+    ament_add_gtest(${PROJECT_NAME}_agilebot_gbt_c12a_test
+            test/testAgilebotGbtC12aModel.cpp
+    )
+    target_include_directories(${PROJECT_NAME}_agilebot_gbt_c12a_test PRIVATE
+            ${PROJECT_BINARY_DIR}/include
+    )
+    ament_target_dependencies(${PROJECT_NAME}_agilebot_gbt_c12a_test ${dependencies} ocs2_robotic_assets)
+    target_link_libraries(${PROJECT_NAME}_agilebot_gbt_c12a_test ${PROJECT_NAME})
 
 endif ()
 

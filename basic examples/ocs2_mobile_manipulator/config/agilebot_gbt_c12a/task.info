@@ -1,0 +1,163 @@
+; Agilebot GBT C12A fixed-base 6-axis manipulator
+model_information
+{
+  ; DefaultManipulator: use only the six revolute joints defined by the URDF.
+  manipulatorModelType     0
+
+  removeJoints
+  {
+  }
+
+  baseFrame                "base_link"
+  ; The supplied model has no separate flange/TCP frame, so link6 is used.
+  eeFrame                  "link6"
+}
+
+model_settings
+{
+  usePreComputation        true
+  recompileLibraries       true
+}
+
+ddp
+{
+  algorithm                       SLQ
+  nThreads                        3
+  threadPriority                  50
+  maxNumIterations                1
+  minRelCost                      0.1
+  constraintTolerance             1e-3
+  displayInfo                     false
+  displayShortSummary             false
+  checkNumericalStability         false
+  debugPrintRollout               false
+  debugCaching                    false
+  AbsTolODE                       1e-5
+  RelTolODE                       1e-3
+  maxNumStepsPerSecond            100000
+  timeStep                        1e-3
+  backwardPassIntegratorType      ODE45
+  constraintPenaltyInitialValue   20.0
+  constraintPenaltyIncreaseRate   2.0
+  preComputeRiccatiTerms          true
+  useFeedbackPolicy               false
+  strategy                        LINE_SEARCH
+
+  lineSearch
+  {
+    minStepLength                 1e-2
+    maxStepLength                 1.0
+    hessianCorrectionStrategy     DIAGONAL_SHIFT
+    hessianCorrectionMultiple     1e-3
+  }
+}
+
+rollout
+{
+  AbsTolODE                       1e-5
+  RelTolODE                       1e-3
+  timeStep                        1e-2
+  integratorType                  ODE45
+  maxNumStepsPerSecond            100000
+  checkNumericalStability         false
+}
+
+mpc
+{
+  timeHorizon                     1.0
+  solutionTimeWindow              0.2
+  coldStart                       false
+  debugPrint                      false
+  mpcDesiredFrequency             100
+  mrtDesiredFrequency             400
+}
+
+initialState
+{
+  arm
+  {
+    ; A bent, nonsingular pose inside the supplied URDF limits.
+    (0,0)  0.0  ; joint1
+    (1,0)  0.5  ; joint2
+    (2,0)  1.0  ; joint3
+    (3,0)  0.0  ; joint4
+    (4,0)  0.7  ; joint5
+    (5,0)  0.0  ; joint6
+  }
+}
+
+inputCost
+{
+  R
+  {
+    arm
+    {
+      scaling 1e-2
+      (0,0)  1.0  ; joint1 velocity
+      (1,1)  1.0  ; joint2 velocity
+      (2,2)  1.0  ; joint3 velocity
+      (3,3)  1.0  ; joint4 velocity
+      (4,4)  1.0  ; joint5 velocity
+      (5,5)  1.0  ; joint6 velocity
+    }
+  }
+}
+
+endEffector
+{
+  dualArmMode      false
+  muPosition       10.0
+  muOrientation     5.0
+}
+
+finalEndEffector
+{
+  dualArmMode      false
+  muPosition       10.0
+  muOrientation     5.0
+}
+
+selfCollision
+{
+  ; Enable only after collision pairs have been validated for this robot.
+  activate          false
+}
+
+jointPositionLimits
+{
+  activate          true
+  mu                0.001
+  delta             1e-3
+}
+
+jointVelocityLimits
+{
+  mu                0.01
+  delta             1e-3
+
+  lowerBound
+  {
+    arm
+    {
+      (0,0)  -2.00  ; joint1 [rad/s]
+      (1,0)  -2.00  ; joint2 [rad/s]
+      (2,0)  -2.60  ; joint3 [rad/s]
+      (3,0)  -3.14  ; joint4 [rad/s]
+      (4,0)  -3.14  ; joint5 [rad/s]
+      (5,0)  -3.14  ; joint6 [rad/s]
+    }
+  }
+
+  upperBound
+  {
+    arm
+    {
+      (0,0)   2.00  ; joint1 [rad/s]
+      (1,0)   2.00  ; joint2 [rad/s]
+      (2,0)   2.60  ; joint3 [rad/s]
+      (3,0)   3.14  ; joint4 [rad/s]
+      (4,0)   3.14  ; joint5 [rad/s]
+      (5,0)   3.14  ; joint6 [rad/s]
+    }
+  }
+}

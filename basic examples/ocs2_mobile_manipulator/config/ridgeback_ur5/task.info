@@ -124,12 +124,14 @@ initialState
   ; initial state for the arm DOFs
   arm
   {
-    (0,0)  2.5  ; ur_arm_shoulder_pan_joint
-    (1,0) -1.0  ; ur_arm_shoulder_lift_joint
-    (2,0)  1.5  ; ur_arm_elbow_joint
-    (3,0)  0.0  ; ur_arm_wrist_1_joint
-    (4,0)  1.0  ; ur_arm_wrist_2_joint
-    (5,0)  0.0  ; ur_arm_wrist_3_joint
+    ; Deliberately start away from readyPosture so the staged demo shows the
+    ; arm settling while the Ridgeback approaches the manipulation pose.
+    (0,0)  0.0  ; ur_arm_shoulder_pan_joint
+    (1,0) -1.45 ; ur_arm_shoulder_lift_joint
+    (2,0)  1.90 ; ur_arm_elbow_joint
+    (3,0) -1.30 ; ur_arm_wrist_1_joint
+    (4,0)  0.80 ; ur_arm_wrist_2_joint
+    (5,0)  0.20 ; ur_arm_wrist_3_joint
   }
 }
 
@@ -187,6 +189,7 @@ inputCost
 
 endEffector
 {
+  dualArmMode    false
   ; end effector quadratic penalty scaling
   muPosition      10.0
   muOrientation    5.0
@@ -194,8 +197,148 @@ endEffector
 
 finalEndEffector
 {
+  dualArmMode    false
   muPosition      10.0
   muOrientation    5.0
+}
+
+; V1 task-level phase management for the Ridgeback + UR5 system.
+; The nominal base-to-EE transform below is FK(q_ready) in base_link.
+basePlacement
+{
+  activate true
+  ; Use the deterministic nominal eeOffset placement directly.
+  ; Set mode to optimizer only when asynchronous base-placement selection is wanted.
+  mode optimizer
+  ；fixed_offset
+  ; Face the active waypoint until the final position tolerance is reached.
+  lineOfSightYaw false
+  approachDistance 0.5
+  ; Begin a continuous LOS-to-final-yaw handover before the 10 cm phase threshold.
+  yawAlignmentDistance 0.20
+  eeOffset
+  {
+    x      -0.56401562
+    y       0.22958525
+    z       0.42246462
+    roll    2.00168553
+    pitch  -0.26202268
+    yaw    -1.69924834
+  }
+}
+
+; Simulation-only seed for the automatic demo target and RViz marker.
+; The target EE pose is FK(q_ready) at this planar base pose.
+simulation
+{
+  initialBasePose
+  {
+    x    1.0
+    y    0.0
+    yaw  0.0
+  }
+}
+
+phaseManager
+{
+  activate           true
+  ; Query base references and task priorities at every OCS2 prediction time.
+  ; Set false to reproduce the legacy solve-level frozen snapshot behavior.
+  predictionHorizonScheduling true
+  enterDistance      0.15
+  stableCycles       5
+  ; Three settled samples are sufficient for phase handover and avoid
+  ; adding visible idle time after the arm reaches the ready posture.
+  readyStableCycles  3
+  transitionTime     0.60
+  prepareTransitionTime 2.0
+  ; State-aware PREPARE translation and final-yaw handover.
+  ; prepareTransitionTime is retained for compatibility but no longer drives
+  ; the PREPARE position reference.
+  progressLead              0.10
+  ; Geometric lookahead is max(progressLead * path_length, minimum distance).
+  ; Position is slewed across MPC updates; future horizon times cannot advance it.
+  prepareMinLeadDistance     0.10 ; [m]
+  ; Advance the PREPARE base reference faster so the arm can finish its
+  ; ready-posture motion without waiting on a slow geometric lookahead.
+  prepareReferenceSpeed      0.30 ; [m/s]
+  ; Legacy compatibility only; yaw starts at completed reference + actual distance.
+  progressEpsilon            0.05
+  yawTransitionStartDistance 0.15
+  yawTransitionTime          0.60
+  ; These are phase-entry gates, not final task tolerances. Keep them reachable
+  ; under the sampled dummy loop so PREPARE cannot deadlock on small residuals.
+  manipulationDistance  0.10
+  manipulationYaw       0.30
+}
+
+readyPosture
+{
+  q
+  {
+    (0,0)  2.5
+    (1,0) -1.0
+    (2,0)  1.5
+    (3,0)  0.0
+    (4,0)  1.0
+    (5,0)  0.0
+  }
+}
+
+baseTrackingCost
+{
+  Q
+  {
+    (0,0)  20.0
+    (1,1)  20.0
+    (2,2)  10.0
+  }
+}
+
+readyPostureCost
+{
+  Q
+  {
+    (0,0)  2.0
+    (1,1)  2.0
+    (2,2)  2.0
+    (3,3)  2.0
+    (4,4)  2.0
+    (5,5)  2.0
+  }
+}
+
+phaseWeights
+{
+  approach
+  {
+    base     1.0
+    ; Start the ready posture in parallel with base approach.  The arm
+    ; objective must be strong enough to avoid waiting for the base to stop.
+    ready    6.0
+    ee       0.0
+    finalEe  0.0
+  }
+  prepare
+  {
+    base     1.0
+    ready    0.5
+    ee       0.00
+    finalEe  0.00
+  }
+  manipulate
+  {
+    ; MANIPULATE is a base-hold phase. Keep the platform from creeping while
+    ; the arm closes the remaining end-effector error. The higher weight is
+    ; needed when the arm is still settling on a lateral target.
+    base     1.0
+    ; Keep the arm near the selected task IK branch while the base settles.
+    ; The EE objective remains dominant, but this prevents small base residuals
+    ; from causing a full posture switch and visible joint oscillation.
+    ready    0.10
+    ee       1.0
+    finalEe  1.0
+  }
 }
 
 selfCollision
@@ -260,12 +403,12 @@ jointVelocityLimits
     ; velocity limits for the arm DOFs
     arm
     {
-      (0,0)  -3.14  ; ur_arm_shoulder_pan_joint velocity
-      (1,0)  -3.14  ; ur_arm_shoulder_lift_joint velocity
-      (2,0)  -3.14  ; ur_arm_elbow_joint velocity
-      (3,0)  -3.14  ; ur_arm_wrist_1_joint velocity
-      (4,0)  -3.14  ; ur_arm_wrist_2_joint velocity
-      (5,0)  -3.14  ; ur_arm_wrist_3_joint velocity
+      (0,0)  -1.0  ; ur_arm_shoulder_pan_joint velocity
+      (1,0)  -1.0  ; ur_arm_shoulder_lift_joint velocity
+      (2,0)  -1.0  ; ur_arm_elbow_joint velocity
+      (3,0)  -1.0  ; ur_arm_wrist_1_joint velocity
+      (4,0)  -1.0  ; ur_arm_wrist_2_joint velocity
+      (5,0)  -1.0  ; ur_arm_wrist_3_joint velocity
     }
   }
 
@@ -302,12 +445,38 @@ jointVelocityLimits
     ; velocity limits for the arm DOFs
     arm
     {
-      (0,0)  3.14  ; ur_arm_shoulder_pan_joint velocity
-      (1,0)  3.14  ; ur_arm_shoulder_lift_joint velocity
-      (2,0)  3.14  ; ur_arm_elbow_joint velocity
-      (3,0)  3.14  ; ur_arm_wrist_1_joint velocity
-      (4,0)  3.14  ; ur_arm_wrist_2_joint velocity
-      (5,0)  3.14  ; ur_arm_wrist_3_joint velocity
+      (0,0)  1.0  ; ur_arm_shoulder_pan_joint velocity
+      (1,0)  1.0  ; ur_arm_shoulder_lift_joint velocity
+      (2,0)  1.0  ; ur_arm_elbow_joint velocity
+      (3,0)  1.0  ; ur_arm_wrist_1_joint velocity
+      (4,0)  1.0  ; ur_arm_wrist_2_joint velocity
+      (5,0)  1.0  ; ur_arm_wrist_3_joint velocity
     }
   }
+}
+
+; Linear [v, omega] bounds used by the OCP and its DDP augmented Lagrangian.
+baseInputLimits
+{
+  activate  true
+  scale     2000.0
+  stepSize  0.2
+}
+
+; Continuous joint/FK reference and executed arm boundary protection.
+armMotion
+{
+  activate true
+  referenceVelocity 1.0
+  referenceAcceleration 2.0
+  positionMargin 0.02
+  preparePositionTolerance 0.12
+  prepareVelocityTolerance 0.15
+  ; Error modulation slows the clock without freezing the prediction horizon.
+  ; The geometric lead cap may saturate further when execution falls behind.
+  executionRatioMin 0.35
+  trackingErrorSoft 0.20
+  trackingErrorHard 0.60
+  referenceLeadMax 0.25 ; [s of offline trajectory] relative to measured progress
+  timeout 30.0
 }

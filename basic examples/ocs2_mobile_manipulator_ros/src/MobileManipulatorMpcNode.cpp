@@ -29,10 +29,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <ocs2_ddp/GaussNewtonDDP_MPC.h>
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
+#include <ocs2_mobile_manipulator/reference/MobileManipulatorReferenceManager.h>
 #include <ocs2_ros_interfaces/mpc/MPC_ROS_Interface.h>
 #include <ocs2_ros_interfaces/synchronized_module/RosReferenceManager.h>
 
+#include <thread>
+
 #include "rclcpp/rclcpp.hpp"
+#include "ocs2_mobile_manipulator_ros/BasePlacementOptimizerActionClient.h"
+#include "ocs2_mobile_manipulator_ros/MobileManipulatorTaskActionServer.h"
 
 using namespace ocs2;
 using namespace mobile_manipulator;
@@ -58,6 +63,25 @@ int main(int argc, char** argv)
     // Robot interface
     MobileManipulatorInterface interface(taskFile, libFolder, urdfFile);
 
+    auto referenceManager = std::dynamic_pointer_cast<MobileManipulatorReferenceManager>(
+        interface.getReferenceManagerPtr());
+    if (!referenceManager) {
+        throw std::runtime_error("MobileManipulatorReferenceManager cast failed.");
+    }
+
+    const bool enableBasePlacementOptimizer = node->get_parameter_or(
+        "enableBasePlacementOptimizer", true);
+    if (interface.getRobotTaskConfig().basePlacement.mode == BasePlacementMode::OPTIMIZER &&
+        enableBasePlacementOptimizer) {
+        referenceManager->setBasePlacementOptimizer(
+            std::make_shared<BasePlacementOptimizerActionClient>(node, "world"));
+        RCLCPP_INFO(node->get_logger(),
+            "Base placement mode=optimizer; Action client uses verified frame 'world'.");
+    } else if (interface.getRobotTaskConfig().phaseManagementActive()) {
+        RCLCPP_INFO(node->get_logger(),
+            "Base placement simulation profile: deterministic fixed-offset reference.");
+    }
+
     // ROS ReferenceManager
     auto rosReferenceManagerPtr = std::make_shared<RosReferenceManager>(
         robotName, interface.getReferenceManagerPtr());
@@ -69,9 +93,46 @@ int main(int argc, char** argv)
         interface.getOptimalControlProblem(), interface.getInitializer());
     mpc.getSolverPtr()->setReferenceManager(rosReferenceManagerPtr);
 
+    // The task Action server shares only the thread-safe target buffer and immutable
+    // reference snapshots with OCS2. Its callbacks run on a separate node/executor,
+    // so feedback, cancellation and completion monitoring never block the MPC spin.
+    TaskActionServerSettings taskActionSettings;
+    node->get_parameter_or("taskActionName", taskActionSettings.actionName,
+                           taskActionSettings.actionName);
+    node->get_parameter_or("taskActionFeedbackRate", taskActionSettings.feedbackRate,
+                           taskActionSettings.feedbackRate);
+    node->get_parameter_or("taskActionTimeout", taskActionSettings.timeout,
+                           taskActionSettings.timeout);
+    node->get_parameter_or("taskEePositionTolerance", taskActionSettings.eePositionTolerance,
+                           taskActionSettings.eePositionTolerance);
+    node->get_parameter_or("taskEeOrientationTolerance", taskActionSettings.eeOrientationTolerance,
+                           taskActionSettings.eeOrientationTolerance);
+    int successStableCycles = static_cast<int>(taskActionSettings.successStableCycles);
+    node->get_parameter_or("taskSuccessStableCycles", successStableCycles,
+                           successStableCycles);
+    if (successStableCycles > 0) {
+        taskActionSettings.successStableCycles = static_cast<size_t>(successStableCycles);
+    }
+
+    rclcpp::NodeOptions taskActionNodeOptions;
+    taskActionNodeOptions.use_global_arguments(false);
+    auto taskActionNode = rclcpp::Node::make_shared(
+        "mobile_manipulator_task_action_server", taskActionNodeOptions);
+    auto taskActionServer = std::make_shared<MobileManipulatorTaskActionServer>(
+        taskActionNode, referenceManager, interface.getPinocchioInterface(),
+        interface.getManipulatorModelInfo(), taskActionSettings);
+    rclcpp::executors::SingleThreadedExecutor taskActionExecutor;
+    taskActionExecutor.add_node(taskActionNode);
+    std::thread taskActionThread([&taskActionExecutor]() { taskActionExecutor.spin(); });
+
     // Launch MPC ROS node
     MPC_ROS_Interface mpcNode(mpc, robotName);
     mpcNode.launchNodes(node);
+
+    taskActionExecutor.cancel();
+    if (taskActionThread.joinable()) {
+        taskActionThread.join();
+    }
 
     // Successful exit
     return 0;

@@ -13,6 +13,20 @@
 
 namespace ocs2
 {
+    namespace
+    {
+        // Interactive-marker feedback should contain a unit quaternion, but sanitize
+        // it at the ownership boundary before it can become an MPC target.
+        Eigen::Quaterniond normalizedOrIdentity(const Eigen::Quaterniond& orientation)
+        {
+            if (!orientation.coeffs().allFinite() || orientation.squaredNorm() <= 1e-12)
+            {
+                return Eigen::Quaterniond::Identity();
+            }
+            return orientation.normalized();
+        }
+    }  // namespace
+
     // Single arm constructor
     UnifiedTargetTrajectoriesInteractiveMarker::UnifiedTargetTrajectoriesInteractiveMarker(
         rclcpp::Node::SharedPtr node, const std::string& topicPrefix,
@@ -156,13 +170,20 @@ namespace ocs2
         interactiveMarker.scale = 0.2;
 
         // Set position and orientation
-        interactiveMarker.pose.position.x = singleArmPosition_.x();
-        interactiveMarker.pose.position.y = singleArmPosition_.y();
-        interactiveMarker.pose.position.z = singleArmPosition_.z();
-        interactiveMarker.pose.orientation.w = singleArmOrientation_.w();
-        interactiveMarker.pose.orientation.x = singleArmOrientation_.x();
-        interactiveMarker.pose.orientation.y = singleArmOrientation_.y();
-        interactiveMarker.pose.orientation.z = singleArmOrientation_.z();
+        Eigen::Vector3d position;
+        Eigen::Quaterniond orientation;
+        {
+            std::lock_guard lock(markerPoseMutex_);
+            position = singleArmPosition_;
+            orientation = singleArmOrientation_;
+        }
+        interactiveMarker.pose.position.x = position.x();
+        interactiveMarker.pose.position.y = position.y();
+        interactiveMarker.pose.position.z = position.z();
+        interactiveMarker.pose.orientation.w = orientation.w();
+        interactiveMarker.pose.orientation.x = orientation.x();
+        interactiveMarker.pose.orientation.y = orientation.y();
+        interactiveMarker.pose.orientation.z = orientation.z();
 
         // Create a box marker
         const auto boxMarker = createBoxMarker();
@@ -195,8 +216,21 @@ namespace ocs2
         interactiveMarker.description = isLeftArm ? "Left" : "Right";
 
         // Set position and orientation based on arm type
-        const auto& position = isLeftArm ? leftArmPosition_ : rightArmPosition_;
-        const auto& orientation = isLeftArm ? leftArmOrientation_ : rightArmOrientation_;
+        Eigen::Vector3d position;
+        Eigen::Quaterniond orientation;
+        {
+            std::lock_guard lock(markerPoseMutex_);
+            if (isLeftArm)
+            {
+                position = leftArmPosition_;
+                orientation = leftArmOrientation_;
+            }
+            else
+            {
+                position = rightArmPosition_;
+                orientation = rightArmOrientation_;
+            }
+        }
 
         interactiveMarker.pose.position.x = position.x();
         interactiveMarker.pose.position.y = position.y();
@@ -230,7 +264,7 @@ namespace ocs2
         visualization_msgs::msg::Marker marker;
 
         // Use sphere in continuous mode, otherwise use cube
-        if (continuousMode_)
+        if (continuousMode_.load())
         {
             marker.type = visualization_msgs::msg::Marker::SPHERE;
         }
@@ -317,13 +351,14 @@ namespace ocs2
             singleArmPosition_ = Eigen::Vector3d(feedback->pose.position.x,
                                                  feedback->pose.position.y,
                                                  feedback->pose.position.z);
-            singleArmOrientation_ = Eigen::Quaterniond(
+            singleArmOrientation_ = normalizedOrIdentity(Eigen::Quaterniond(
                 feedback->pose.orientation.w, feedback->pose.orientation.x,
-                feedback->pose.orientation.y, feedback->pose.orientation.z);
+                feedback->pose.orientation.y, feedback->pose.orientation.z));
         }
 
         // Only send trajectories if this is a menu feedback and not in continuous mode
-        if (feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::MENU_SELECT && !continuousMode_)
+        if (feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::MENU_SELECT &&
+            !continuousMode_.load())
         {
             sendSingleArmTrajectories();
         }
@@ -335,17 +370,28 @@ namespace ocs2
     {
         const bool isLeftArm = armType == ArmType::LEFT;
 
-        // Update arm pose
-        Eigen::Vector3d& position = isLeftArm ? leftArmPosition_ : rightArmPosition_;
-        Eigen::Quaterniond& orientation = isLeftArm ? leftArmOrientation_ : rightArmOrientation_;
-
-        position = Eigen::Vector3d(feedback->pose.position.x,
-                                   feedback->pose.position.y,
-                                   feedback->pose.position.z);
-        orientation = Eigen::Quaterniond(feedback->pose.orientation.w,
-                                         feedback->pose.orientation.x,
-                                         feedback->pose.orientation.y,
-                                         feedback->pose.orientation.z);
+        // Update the complete pose under one lock. The timer can publish while
+        // feedback is being processed, so it must never observe a half-updated
+        // position/orientation pair.
+        {
+            std::lock_guard lock(markerPoseMutex_);
+            const Eigen::Vector3d position(feedback->pose.position.x,
+                                           feedback->pose.position.y,
+                                           feedback->pose.position.z);
+            const Eigen::Quaterniond orientation = normalizedOrIdentity(Eigen::Quaterniond(
+                feedback->pose.orientation.w, feedback->pose.orientation.x,
+                feedback->pose.orientation.y, feedback->pose.orientation.z));
+            if (isLeftArm)
+            {
+                leftArmPosition_ = position;
+                leftArmOrientation_ = orientation;
+            }
+            else
+            {
+                rightArmPosition_ = position;
+                rightArmOrientation_ = orientation;
+            }
+        }
 
         // Only publish trajectories if this is a menu feedback (not just position update)
         if (feedback->event_type == visualization_msgs::msg::InteractiveMarkerFeedback::MENU_SELECT)
@@ -362,8 +408,6 @@ namespace ocs2
         auto sendPoseCallback = [this](
             const visualization_msgs::msg::InteractiveMarkerFeedback::ConstSharedPtr& feedback)
         {
-            // Use stored current position for menu actions
-            std::lock_guard lock(markerPoseMutex_);
             sendSingleArmTrajectories();
         };
 
@@ -423,7 +467,7 @@ namespace ocs2
 
     void UnifiedTargetTrajectoriesInteractiveMarker::updateSingleArmMenuVisibility()
     {
-        if (continuousMode_)
+        if (continuousMode_.load())
         {
             // Hide "Send target pose" button in continuous mode
             singleArmMenuHandler_->setVisible(sendPoseHandle_, false);
@@ -439,7 +483,7 @@ namespace ocs2
 
     void UnifiedTargetTrajectoriesInteractiveMarker::updateDualArmMenuVisibility()
     {
-        if (continuousMode_)
+        if (continuousMode_.load())
         {
             // Hide send buttons in continuous mode
             leftArmMenuHandler_->setVisible(leftArmSendHandle_, false);
@@ -463,18 +507,41 @@ namespace ocs2
 
     void UnifiedTargetTrajectoriesInteractiveMarker::sendSingleArmTrajectories()
     {
+        Eigen::Vector3d position;
+        Eigen::Quaterniond orientation;
+        {
+            // Take an atomic pose snapshot, then release the lock before invoking
+            // user code or publishing. This keeps every target internally consistent
+            // and avoids blocking marker feedback on trajectory generation.
+            std::lock_guard lock(markerPoseMutex_);
+            position = singleArmPosition_;
+            orientation = singleArmOrientation_;
+        }
+
         SystemObservation observation;
         {
             std::lock_guard lock(latestObservationMutex_);
             observation = latestObservation_;
         }
 
-        const auto targetTrajectories = singleArmFunction_(singleArmPosition_, singleArmOrientation_, observation);
+        const auto targetTrajectories = singleArmFunction_(position, normalizedOrIdentity(orientation), observation);
         targetTrajectoriesPublisherPtr_->publishTargetTrajectories(targetTrajectories);
     }
 
     void UnifiedTargetTrajectoriesInteractiveMarker::sendDualArmTrajectories()
     {
+        Eigen::Vector3d leftPosition;
+        Eigen::Quaterniond leftOrientation;
+        Eigen::Vector3d rightPosition;
+        Eigen::Quaterniond rightOrientation;
+        {
+            std::lock_guard lock(markerPoseMutex_);
+            leftPosition = leftArmPosition_;
+            leftOrientation = leftArmOrientation_;
+            rightPosition = rightArmPosition_;
+            rightOrientation = rightArmOrientation_;
+        }
+
         SystemObservation observation;
         {
             std::lock_guard lock(latestObservationMutex_);
@@ -482,8 +549,8 @@ namespace ocs2
         }
 
         const auto targetTrajectories = dualArmFunction_(
-            leftArmPosition_, leftArmOrientation_,
-            rightArmPosition_, rightArmOrientation_,
+            leftPosition, normalizedOrIdentity(leftOrientation),
+            rightPosition, normalizedOrIdentity(rightOrientation),
             observation);
 
         targetTrajectoriesPublisherPtr_->publishTargetTrajectories(targetTrajectories);
@@ -491,8 +558,9 @@ namespace ocs2
 
     void UnifiedTargetTrajectoriesInteractiveMarker::togglePublishMode()
     {
-        continuousMode_ = !continuousMode_;
-        if (continuousMode_)
+        const bool continuousMode = !continuousMode_.load();
+        continuousMode_.store(continuousMode);
+        if (continuousMode)
         {
             RCLCPP_INFO(node_->get_logger(), "Continuous mode enabled. Markers will publish trajectories at %f Hz.",
                         publishRate_);
@@ -527,7 +595,7 @@ namespace ocs2
 
     void UnifiedTargetTrajectoriesInteractiveMarker::continuousPublishCallback()
     {
-        if (continuousMode_)
+        if (continuousMode_.load())
         {
             if (mode_ == Mode::SINGLE_ARM)
             {
@@ -584,7 +652,7 @@ namespace ocs2
     {
         std::lock_guard lock(markerPoseMutex_);
         singleArmPosition_ = position;
-        singleArmOrientation_ = orientation;
+        singleArmOrientation_ = normalizedOrIdentity(orientation);
     }
 
     void UnifiedTargetTrajectoriesInteractiveMarker::setDualArmPose(ArmType armType, const Eigen::Vector3d& position,
@@ -594,12 +662,12 @@ namespace ocs2
         if (armType == ArmType::LEFT)
         {
             leftArmPosition_ = position;
-            leftArmOrientation_ = orientation;
+            leftArmOrientation_ = normalizedOrIdentity(orientation);
         }
         else
         {
             rightArmPosition_ = position;
-            rightArmOrientation_ = orientation;
+            rightArmOrientation_ = normalizedOrIdentity(orientation);
         }
     }
 
@@ -622,7 +690,7 @@ namespace ocs2
 
     bool UnifiedTargetTrajectoriesInteractiveMarker::isContinuousMode() const
     {
-        return continuousMode_;
+        return continuousMode_.load();
     }
 
     IMarkerControl::Mode UnifiedTargetTrajectoriesInteractiveMarker::getMode() const

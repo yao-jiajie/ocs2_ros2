@@ -190,8 +190,17 @@ namespace ocs2
         for (int i = 0; i < endEffectorFrameIds_.size(); i++)
         {
             const size_t frameId = endEffectorFrameIds_[i];
-            errors.emplace_back(quaternionDistance(matrixToQuaternion(data.oMf[frameId].rotation()),
-                                                   referenceOrientations[i]));
+            // Quaternion signs are equivalent physically, but quaternionDistance()
+            // is sign-sensitive.  Eigen's matrix-to-quaternion conversion may
+            // choose either hemisphere near a 180 degree rotation, so align the
+            // measured quaternion with the reference before computing the error.
+            quaternion_t measured = matrixToQuaternion(data.oMf[frameId].rotation());
+            const quaternion_t& reference = referenceOrientations[i];
+            if (measured.coeffs().dot(reference.coeffs()) < 0.0)
+            {
+                measured.coeffs() *= -1.0;
+            }
+            errors.emplace_back(quaternionDistance(measured, reference));
         }
         return errors;
     }
@@ -215,8 +224,13 @@ namespace ocs2
         {
             VectorFunctionLinearApproximation err;
             const size_t frameId = endEffectorFrameIds_[i];
-            const quaternion_t q = matrixToQuaternion(data.oMf[frameId].rotation());
-            err.f = quaternionDistance(q, referenceOrientations[i]);
+            quaternion_t q = matrixToQuaternion(data.oMf[frameId].rotation());
+            const quaternion_t& reference = referenceOrientations[i];
+            if (q.coeffs().dot(reference.coeffs()) < 0.0)
+            {
+                q.coeffs() *= -1.0;
+            }
+            err.f = quaternionDistance(q, reference);
             matrix_t J = matrix_t::Zero(6, model.nq);
             getFrameJacobian(model, data, frameId, rf, J);
             const matrix_t Jqdist =

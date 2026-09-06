@@ -39,6 +39,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_robotic_tools/common/RobotInterface.h>
 
 #include <ocs2_mobile_manipulator/FactoryFunctions.h>
+#include <ocs2_mobile_manipulator/JointInputLimits.h>
+#include <ocs2_mobile_manipulator/model/RobotTaskConfig.h>
+#include <ocs2_mobile_manipulator/reference/MobileManipulatorReference.h>
 #include <ocs2_pinocchio_interface/PinocchioInterface.h>
 #include <ocs2_self_collision/PinocchioGeometryInterface.h>
 
@@ -84,6 +87,16 @@ namespace ocs2::mobile_manipulator
 
         const ManipulatorModelInfo& getManipulatorModelInfo() const { return manipulatorModelInfo_; }
 
+        const RobotTaskConfig& getRobotTaskConfig() const { return *taskConfig_; }
+        const JointInputLimits& getExecutionInputLimits() const { return executionInputLimits_; }
+
+        bool isDualArm() const { return taskConfig_->dualArmMode; }
+
+        std::shared_ptr<const ReferenceSnapshot> getReferenceSnapshot() const
+        {
+            return snapshotStore_ ? snapshotStore_->get() : nullptr;
+        }
+
         // 获取自碰撞几何接口
         std::unique_ptr<PinocchioGeometryInterface> getPinocchioGeometryInterface() const;
 
@@ -96,9 +109,8 @@ namespace ocs2::mobile_manipulator
         // 获取自碰撞约束是否启用
         bool isSelfCollisionEnabled() const { return selfCollisionEnabled_; }
 
-        bool dual_arm_ = false;
-
     private:
+        JointInputLimits executionInputLimits_;
         std::unique_ptr<StateInputCost> getQuadraticInputCost(const std::string& taskFile);
         std::unique_ptr<StateCost> getEndEffectorConstraint(const PinocchioInterface& pinocchioInterface,
                                                             const std::string& taskFile,
@@ -125,6 +137,8 @@ namespace ocs2::mobile_manipulator
 
         OptimalControlProblem problem_;
         std::shared_ptr<ReferenceManager> referenceManagerPtr_;
+        std::shared_ptr<const RobotTaskConfig> taskConfig_;
+        std::shared_ptr<ReferenceSnapshotStore> snapshotStore_;
 
         std::unique_ptr<RolloutBase> rolloutPtr_;
         std::unique_ptr<Initializer> initializerPtr_;

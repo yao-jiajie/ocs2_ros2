@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -132,7 +133,7 @@ namespace ocs2
         // Mode and configuration
         Mode mode_;
         double publishRate_;
-        bool continuousMode_;
+        std::atomic_bool continuousMode_;
         // Timer and publishing
         rclcpp::TimerBase::SharedPtr publishTimer_;
         std::string topicPrefix_;

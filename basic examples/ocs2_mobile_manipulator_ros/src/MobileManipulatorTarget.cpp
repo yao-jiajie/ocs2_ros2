@@ -34,6 +34,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <boost/property_tree/info_parser.hpp>
 #include <ocs2_core/misc/LoadData.h>
 #include <ocs2_mobile_manipulator/ManipulatorModelInfo.h>
+#include <ocs2_mobile_manipulator/reference/SimulationTarget.h>
+
+#include <cmath>
 
 using namespace ocs2;
 
@@ -159,6 +162,8 @@ int main(int argc, char* argv[])
 
     std::string taskFile = node->get_parameter("taskFile").as_string();
     bool dualArmMode = readDualArmModeFromTaskFile(taskFile);
+    const auto simulationTarget =
+        mobile_manipulator::loadSimulationTarget(taskFile);
 
     bool enableDynamicFrame = false;
     if (node->has_parameter("enableDynamicFrame"))
@@ -181,26 +186,16 @@ int main(int argc, char* argv[])
     {
         RCLCPP_INFO(node->get_logger(), "Dynamic frame selection disabled. Using default frame: %s", markerFrame.c_str());
     }
-
-    bool enableJoystick = false;
-    try
+    if (simulationTarget && markerFrame != simulationTarget->frameId)
     {
-        enableJoystick = node->get_parameter("enableJoystick").as_bool();
-    }
-    catch (const rclcpp::exceptions::ParameterNotDeclaredException&)
-    {
-        enableJoystick = false;
+        RCLCPP_WARN(node->get_logger(),
+                    "Simulation EE target is expressed in '%s'; overriding marker frame '%s'.",
+                    simulationTarget->frameId.c_str(), markerFrame.c_str());
+        markerFrame = simulationTarget->frameId;
     }
 
-    bool enableAutoPosition = false;
-    try
-    {
-        enableAutoPosition = node->get_parameter("enableAutoPosition").as_bool();
-    }
-    catch (const rclcpp::exceptions::ParameterNotDeclaredException&)
-    {
-        enableAutoPosition = false;
-    }
+    const bool enableJoystick = node->get_parameter_or("enableJoystick", false);
+    const bool enableAutoPosition = node->get_parameter_or("enableAutoPosition", false);
 
     std::unique_ptr<JoystickMarkerWrapper> joystickControl;
     std::unique_ptr<MarkerAutoPositionWrapper> autoPositionWrapper;
@@ -234,6 +229,23 @@ int main(int argc, char* argv[])
     // Single arm mode
     RCLCPP_INFO(node->get_logger(), "Single arm mode enabled");
     UnifiedTargetTrajectoriesInteractiveMarker targetPoseCommand(node, robotName, &goalPoseToTargetTrajectories, 10.0, markerFrame);
+
+    if (simulationTarget)
+    {
+        targetPoseCommand.setSingleArmPose(simulationTarget->position,
+                                           simulationTarget->orientation);
+        targetPoseCommand.updateMarkerDisplay("Goal", simulationTarget->position,
+                                              simulationTarget->orientation);
+        RCLCPP_INFO(node->get_logger(),
+                    "simulation_ee_target mode=%s frame_id=%s "
+                    "target_position=[%.12f %.12f %.12f] "
+                    "target_quaternion=[%.12f %.12f %.12f %.12f] source=rviz_marker",
+                    simulationTarget->placementMode.c_str(), simulationTarget->frameId.c_str(),
+                    simulationTarget->position.x(), simulationTarget->position.y(),
+                    simulationTarget->position.z(), simulationTarget->orientation.x(),
+                    simulationTarget->orientation.y(), simulationTarget->orientation.z(),
+                    simulationTarget->orientation.w());
+    }
 
     if (enableJoystick)
     {
