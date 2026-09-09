@@ -1,0 +1,71 @@
+; Batch2 kinematic search window, NOT the global workspace. No collision checks.
+; +X is forward in base_link and torso_link; torso is after waist yaw.
+torsoFrame torso_link
+sharedJoints { [0] lift_lower_joint [1] lift_upper_joint [2] waist_pitch_joint [3] waist_roll_joint [4] waist_yaw_joint }
+headJoints { [0] head_yaw_joint [1] head_pitch_joint }
+leftArmJoints {
+  [0] left_shoulder_pitch_joint [1] left_shoulder_roll_joint [2] left_shoulder_yaw_joint
+  [3] left_elbow_pitch_joint [4] left_wrist_yaw_joint [5] left_wrist_pitch_joint [6] left_wrist_roll_joint
+}
+rightArmJoints {
+  [0] right_shoulder_pitch_joint [1] right_shoulder_roll_joint [2] right_shoulder_yaw_joint
+  [3] right_elbow_pitch_joint [4] right_wrist_yaw_joint [5] right_wrist_pitch_joint [6] right_wrist_roll_joint
+}
+; Interior preparation seed. Batch3 uses the selected hypothesis as PREPARE reference.
+; The head components are replaced with the measured head posture per request.
+preparationPosture {
+  lift_lower_joint -0.3
+  lift_upper_joint 0.5
+  waist_pitch_joint -0.2
+  waist_roll_joint 0.0
+  waist_yaw_joint 0.0
+  head_yaw_joint 0.0
+  head_pitch_joint 0.0
+  left_shoulder_pitch_joint 0.6
+  left_shoulder_roll_joint 0.05
+  left_shoulder_yaw_joint 0.0
+  left_elbow_pitch_joint -1.6
+  left_wrist_yaw_joint 0.0
+  left_wrist_pitch_joint 0.0
+  left_wrist_roll_joint 0.0
+  right_shoulder_pitch_joint 0.6
+  right_shoulder_roll_joint -0.05
+  right_shoulder_yaw_joint 0.0
+  right_elbow_pitch_joint -1.6
+  right_wrist_yaw_joint 0.0
+  right_wrist_pitch_joint 0.0
+  right_wrist_roll_joint 0.0
+}
+; Each hypothesis keeps net torso pitch at zero and uses no torso yaw branch.
+torsoHypotheses {
+  upright { lift_lower_joint -0.3 lift_upper_joint 0.5 waist_pitch_joint -0.2 waist_roll_joint 0.0 waist_yaw_joint 0.0 }
+  lowered { lift_lower_joint -0.5 lift_upper_joint 0.8 waist_pitch_joint -0.3 waist_roll_joint 0.0 waist_yaw_joint 0.0 }
+  low { lift_lower_joint -0.7 lift_upper_joint 1.0 waist_pitch_joint -0.3 waist_roll_joint 0.0 waist_yaw_joint 0.0 }
+}
+radiusMin 0.35
+radiusMax 0.85
+radiusStep 0.10
+nominalRadius 0.55
+angularSamples 16
+currentSideHalfAngle 1.22
+yawOffsets { [0] 0.0 [1] -0.26 [2] 0.26 }
+adaptiveRadius true
+initialRings 3
+minFeasibleCandidates 4
+maxCandidates 864
+timeout 3.0
+frontMinX 0.05
+frontHalfAngle 1.22
+; GRWV shoulder-to-tool chain offsets sum to 0.994546 m. 1 m is an outer bound,
+; not a guarantee that any pose inside it is reachable and not base-to-tool reach.
+maxArmReach 1.0
+positionTolerance 0.001
+orientationTolerance 0.005
+orientationLengthScale 0.3
+ikIterations 100
+ikSeeds 3
+qualityLoss 0.15
+; Motion-time ranking only; no Nav2 path-length or obstacle feasibility claim.
+forwardSpeed 0.3
+reverseSpeed 0.0
+yawSpeed 0.5

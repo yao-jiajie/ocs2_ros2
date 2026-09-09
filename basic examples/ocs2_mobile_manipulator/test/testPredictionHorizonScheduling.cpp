@@ -337,6 +337,9 @@ TEST(PredictionHorizonSchedule, delayedOptimizerResultBuildsNewGenerationSchedul
   result.basePose << 0.7, -0.4, 1.1;
   optimizer->completions.back()(result);
   manager.preSolverRun(0.2, 1.7, state);
+  ASSERT_EQ(optimizer->completions.size(), 2U);
+  optimizer->completions.back()(result);
+  manager.preSolverRun(0.3, 1.8, state);
   const auto newSnapshot = manager.snapshot();
   EXPECT_GT(newSnapshot->generation, oldGeneration);
   EXPECT_TRUE(newSnapshot->baseReferenceSchedule.manipulationPose.isApprox(

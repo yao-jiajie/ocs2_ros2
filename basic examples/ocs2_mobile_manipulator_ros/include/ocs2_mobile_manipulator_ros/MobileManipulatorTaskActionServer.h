@@ -36,8 +36,8 @@ struct TaskActionServerSettings {
  *
  * This class only submits TargetTrajectories and observes the immutable reference
  * snapshot. It never advances PhaseManager itself and never waits in the solver
- * thread. Canceling the ROS action stops orchestration/monitoring; it deliberately
- * does not replace the active OCS2 target in this first integration stage.
+ * thread. Cancellation and timeout request a measured controlled hold from the
+ * reference manager.
  */
 class MobileManipulatorTaskActionServer {
  public:

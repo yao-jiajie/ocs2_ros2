@@ -37,7 +37,9 @@ TEST_F(ArmReferenceTest, JointAndEeReferencesAgreeAndPreserveInitialVelocity) {
   EXPECT_TRUE(path->position(10+path->duration).isApprox(goal,1e-12));
   EXPECT_LT(path->velocity(10+path->duration).norm(),1e-12);
   EXPECT_LT(path->acceleration(10+path->duration).norm(),1e-12);
-  for(double t:path->sampleTimes) {
+  ASSERT_EQ(path->endEffectorReferences.size(), 1U);
+  EXPECT_EQ(path->endEffectorReferences.frame(0), config->modelInfo.eeFrame);
+  for(double t:path->endEffectorReferences.sampleTimes()) {
     x.tail<6>()=path->position(t);
     EXPECT_LE(path->velocity(t).cwiseAbs().maxCoeff(),config->armMotion.referenceVelocity+1e-6);
     EXPECT_LE(path->acceleration(t).cwiseAbs().maxCoeff(),config->armMotion.referenceAcceleration+1e-6);

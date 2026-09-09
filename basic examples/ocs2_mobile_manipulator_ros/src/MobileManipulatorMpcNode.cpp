@@ -37,6 +37,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "rclcpp/rclcpp.hpp"
 #include "ocs2_mobile_manipulator_ros/BasePlacementOptimizerActionClient.h"
+#include "ocs2_mobile_manipulator_ros/DualArmPlacementOptimizerActionClient.h"
+#include "ocs2_mobile_manipulator_ros/DualArmTaskActionServer.h"
 #include "ocs2_mobile_manipulator_ros/MobileManipulatorTaskActionServer.h"
 
 using namespace ocs2;
@@ -73,10 +75,21 @@ int main(int argc, char** argv)
         "enableBasePlacementOptimizer", true);
     if (interface.getRobotTaskConfig().basePlacement.mode == BasePlacementMode::OPTIMIZER &&
         enableBasePlacementOptimizer) {
-        referenceManager->setBasePlacementOptimizer(
-            std::make_shared<BasePlacementOptimizerActionClient>(node, "world"));
-        RCLCPP_INFO(node->get_logger(),
-            "Base placement mode=optimizer; Action client uses verified frame 'world'.");
+        if (interface.isDualArm()) {
+            const std::string dualPlacementAction = node->get_parameter_or(
+                "dualPlacementActionName", std::string("/grwv/optimize_dual_placement"));
+            referenceManager->setBasePlacementOptimizer(
+                std::make_shared<DualArmPlacementOptimizerActionClient>(
+                    node, "world", dualPlacementAction));
+            RCLCPP_INFO(node->get_logger(),
+                "Dual-arm base placement mode=optimizer; Action=%s frame=world.",
+                dualPlacementAction.c_str());
+        } else {
+            referenceManager->setBasePlacementOptimizer(
+                std::make_shared<BasePlacementOptimizerActionClient>(node, "world"));
+            RCLCPP_INFO(node->get_logger(),
+                "Base placement mode=optimizer; Action client uses verified frame 'world'.");
+        }
     } else if (interface.getRobotTaskConfig().phaseManagementActive()) {
         RCLCPP_INFO(node->get_logger(),
             "Base placement simulation profile: deterministic fixed-offset reference.");
@@ -97,8 +110,6 @@ int main(int argc, char** argv)
     // reference snapshots with OCS2. Its callbacks run on a separate node/executor,
     // so feedback, cancellation and completion monitoring never block the MPC spin.
     TaskActionServerSettings taskActionSettings;
-    node->get_parameter_or("taskActionName", taskActionSettings.actionName,
-                           taskActionSettings.actionName);
     node->get_parameter_or("taskActionFeedbackRate", taskActionSettings.feedbackRate,
                            taskActionSettings.feedbackRate);
     node->get_parameter_or("taskActionTimeout", taskActionSettings.timeout,
@@ -118,9 +129,33 @@ int main(int argc, char** argv)
     taskActionNodeOptions.use_global_arguments(false);
     auto taskActionNode = rclcpp::Node::make_shared(
         "mobile_manipulator_task_action_server", taskActionNodeOptions);
-    auto taskActionServer = std::make_shared<MobileManipulatorTaskActionServer>(
-        taskActionNode, referenceManager, interface.getPinocchioInterface(),
-        interface.getManipulatorModelInfo(), taskActionSettings);
+    std::shared_ptr<MobileManipulatorTaskActionServer> taskActionServer;
+    std::shared_ptr<DualArmTaskActionServer> dualTaskActionServer;
+    if (interface.isDualArm()) {
+        DualArmTaskActionServerSettings dualSettings;
+        dualSettings.feedbackRate = taskActionSettings.feedbackRate;
+        dualSettings.timeout = taskActionSettings.timeout;
+        dualSettings.basePositionTolerance =
+            interface.getRobotTaskConfig().phaseManager.manipulationDistance;
+        dualSettings.baseYawTolerance =
+            interface.getRobotTaskConfig().phaseManager.manipulationYaw;
+        dualSettings.eePositionTolerance = taskActionSettings.eePositionTolerance;
+        dualSettings.eeOrientationTolerance = taskActionSettings.eeOrientationTolerance;
+        dualSettings.armVelocityTolerance =
+            interface.getRobotTaskConfig().armMotion.prepareVelocityTolerance;
+        dualSettings.successStableCycles = taskActionSettings.successStableCycles;
+        node->get_parameter_or("dualTaskActionName", dualSettings.actionName,
+                               dualSettings.actionName);
+        dualTaskActionServer = std::make_shared<DualArmTaskActionServer>(
+            taskActionNode, referenceManager, interface.getPinocchioInterface(),
+            interface.getManipulatorModelInfo(), dualSettings);
+    } else {
+        node->get_parameter_or("taskActionName", taskActionSettings.actionName,
+                               taskActionSettings.actionName);
+        taskActionServer = std::make_shared<MobileManipulatorTaskActionServer>(
+            taskActionNode, referenceManager, interface.getPinocchioInterface(),
+            interface.getManipulatorModelInfo(), taskActionSettings);
+    }
     rclcpp::executors::SingleThreadedExecutor taskActionExecutor;
     taskActionExecutor.add_node(taskActionNode);
     std::thread taskActionThread([&taskActionExecutor]() { taskActionExecutor.spin(); });

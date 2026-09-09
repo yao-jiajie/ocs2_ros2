@@ -161,8 +161,11 @@ void MobileManipulatorTaskActionServer::updateTask() {
     return;
   }
   if (task.goalHandle->is_canceling()) {
+    if (task.submitted) {
+      referenceManager_->requestHold("TASK_CANCELED", task.targetVector);
+    }
     const std::string message = task.submitted
-        ? "Task monitoring canceled; the active OCS2 target remains unchanged."
+        ? "Task canceled; controlled hold requested."
         : "Task canceled before submission.";
     task.goalHandle->canceled(makeResult(false, message, task.metrics));
     RCLCPP_WARN(node_->get_logger(), "[Action] task_finish status=CANCELED");
@@ -173,7 +176,10 @@ void MobileManipulatorTaskActionServer::updateTask() {
   const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - task.startTime).count();
   if (elapsed > settings_.timeout) {
-    task.goalHandle->abort(makeResult(false, "Task timed out.", task.metrics));
+    if (task.submitted) {
+      referenceManager_->requestHold("TASK_TIMEOUT", task.targetVector);
+    }
+    task.goalHandle->abort(makeResult(false, "Task timed out; controlled hold requested.", task.metrics));
     RCLCPP_ERROR(node_->get_logger(), "[Action] task_finish status=ABORTED reason=TIMEOUT");
     activeTask_.reset();
     return;

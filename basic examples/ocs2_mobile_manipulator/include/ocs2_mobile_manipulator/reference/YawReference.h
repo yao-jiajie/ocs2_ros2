@@ -32,6 +32,6 @@ YawReferenceResult computeYawReference(
     const Eigen::Vector3d& approachPose,
     const Eigen::Vector3d& manipulationPose,
     scalar_t nominalYaw, scalar_t manipulationDistance,
-    scalar_t yawAlignmentDistance);
+    scalar_t yawAlignmentDistance, bool allowReverseApproach = true);
 
 }  // namespace ocs2::mobile_manipulator

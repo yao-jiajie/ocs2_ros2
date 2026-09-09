@@ -18,12 +18,14 @@ namespace {
 
 class FakePlacementOptimizer final : public BasePlacementOptimizerInterface {
  public:
-  bool request(const MobileManipulatorTarget&, Completion completion,
+  bool request(const MobileManipulatorTarget& target, Completion completion,
                std::string&) override {
+    requests.push_back(target);
     callbacks.push_back(std::move(completion));
     return true;
   }
 
+  std::vector<MobileManipulatorTarget> requests;
   std::vector<Completion> callbacks;
 };
 
@@ -51,6 +53,20 @@ TEST(BasePlacementPlanner, fixedSe3OffsetIsProjectedToSe2) {
   ASSERT_TRUE(result.valid);
   EXPECT_TRUE(result.basePose.isApprox(Eigen::Vector3d(0.35, 2.0, 0.0), 1e-12));
   EXPECT_FALSE(result.basePose.head<2>().isApprox(target.leftEe.translation().head<2>()));
+}
+
+TEST(BasePlacementPlanner, dualArmRequiresAnOptimizerOverride) {
+  BasePlacementSettings settings;
+  settings.activate = true;
+  settings.mode = BasePlacementMode::OPTIMIZER;
+  BasePlacementPlanner planner(settings);
+  MobileManipulatorTarget target;
+  target.dualArm = true;
+  EXPECT_FALSE(planner.plan(target).valid);
+  settings.optimizerOverride->set(Eigen::Vector3d(0.4, -0.2, 0.3));
+  const auto result = planner.plan(target);
+  ASSERT_TRUE(result.valid);
+  EXPECT_TRUE(result.basePose.isApprox(Eigen::Vector3d(0.4, -0.2, 0.3), 1e-12));
 }
 
 TEST(BaseReferenceGenerator, generatesCurrentPoseAwareApproachPoseAndYaw) {
@@ -88,6 +104,24 @@ TEST(BaseReferenceGenerator, holdsCurrentPositionInsideApproachRadius) {
   EXPECT_TRUE(reference.manipulationPose().isApprox(Eigen::Vector3d(0.3, 0.4, 0.0), 1e-12));
   EXPECT_TRUE(reference.approachPose().isApprox(
       Eigen::Vector3d(0.0, 0.0, std::atan2(0.4, 0.3)), 1e-12));
+}
+
+TEST(BaseReferenceGenerator, forwardOnlyApproachTurnsTowardRearWaypoint) {
+  BasePlacementSettings settings;
+  settings.activate = true;
+  settings.allowReverseApproach = false;
+  MobileManipulatorTarget target;
+  target.leftEe.translation() = Eigen::Vector3d(-1.0, 0.0, 0.8);
+  const auto reference = BaseReferenceGenerator(settings).generate(target, Eigen::Vector3d::Zero());
+  EXPECT_NEAR(std::cos(reference.approach_yaw), -1.0, 1e-12);
+  EXPECT_NEAR(reference.approach_x, -0.5, 1e-12);
+  for (const auto phase : {Phase::APPROACH, Phase::PREPARE}) {
+    const auto yaw = computeYawReference(phase, true, Eigen::Vector3d::Zero(),
+        reference.approachPose(), reference.manipulationPose(), reference.approach_yaw,
+        0.1, 0.2, settings.allowReverseApproach);
+    EXPECT_FALSE(yaw.selectedReverse);
+    EXPECT_NEAR(std::cos(yaw.activeYaw), -1.0, 1e-12);
+  }
 }
 
 TEST(BaseReferenceGenerator, preservesCurrentYawWhenManipulationPositionCoincides) {
@@ -456,6 +490,67 @@ TEST(ReferenceManager, lineOfSightYawDecouplesNonholonomicApproachHeading) {
               std::atan2(-1.0, 1.0), 1e-12);
 }
 
+TEST(ReferenceManager, forwardApproachHoldsTranslationUntilAlignedAcrossTheHorizon) {
+  for (const bool horizonScheduling : {false, true}) {
+    for (const double distance : {0.3, 1.0}) {
+      SCOPED_TRACE(horizonScheduling);
+      SCOPED_TRACE(distance);
+      const auto info = ridgebackModelInfo();
+      auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+      config->basePlacement.activate = true;
+      config->basePlacement.allowReverseApproach = false;
+      config->phaseManager.activate = true;
+      config->phaseManager.predictionHorizonScheduling = horizonScheduling;
+      config->phaseManager.stableCycles = 1;
+      config->readyPosture = vector_t::Zero(6);
+      MobileManipulatorReferenceManager manager(config);
+      vector_t target(7);
+      target << -distance, 0.0, 0.8, 0.0, 0.0, 1.0, 0.0;
+      manager.setTargetTrajectories(TargetTrajectories({0.0}, {target}, {vector_t::Zero(8)}));
+      vector_t state = vector_t::Zero(9);
+      manager.preSolverRun(0.0, 1.0, state);
+      manager.preSolverRun(0.5, 1.5, state);
+      const auto turningSnapshot = manager.snapshot();
+      EXPECT_EQ(turningSnapshot->phase, distance < 0.5 ? Phase::PREPARE : Phase::APPROACH);
+      for (const double time : {0.5, 1.0, 1.5, 100.0}) {
+        const auto reference = turningSnapshot->baseReferenceAt(time);
+        EXPECT_TRUE(reference.head<2>().isApprox(state.head<2>(), 1e-12));
+        EXPECT_NEAR(std::cos(reference.z()), -1.0, 1e-12);
+      }
+      state(2) = -M_PI + config->basePlacement.approachYawTolerance;
+      manager.preSolverRun(0.55, 1.55, state);
+      const auto releaseBoundarySnapshot = manager.snapshot();
+      for (const double time : {0.55, 1.0, 1.55, 100.0}) {
+        EXPECT_TRUE(releaseBoundarySnapshot->baseReferenceAt(time).head<2>().isApprox(
+            state.head<2>(), 1e-12));
+      }
+
+      state(2) = -M_PI + config->basePlacement.approachYawTolerance -
+          0.5 * config->basePlacement.approachYawReleaseBand;
+      manager.preSolverRun(0.6, 1.6, state);
+      const auto halfReleaseSnapshot = manager.snapshot();
+      EXPECT_LT(halfReleaseSnapshot->baseReference.x(), state(0));
+      if (distance == 1.0) {
+        EXPECT_NEAR(halfReleaseSnapshot->baseReference.x(), -0.25, 1e-12);
+      }
+      for (const double time : {0.6, 1.0, 1.6, 100.0}) {
+        EXPECT_TRUE(halfReleaseSnapshot->baseReferenceAt(time).head<2>().isApprox(
+            halfReleaseSnapshot->baseReference.head<2>(), 1e-12));
+      }
+
+      state(2) = -M_PI + config->basePlacement.approachYawTolerance -
+          config->basePlacement.approachYawReleaseBand;
+      manager.preSolverRun(0.65, 1.65, state);
+      if (distance == 1.0) {
+        EXPECT_NEAR(manager.snapshot()->baseReference.x(), -0.5, 1e-12);
+      } else {
+        EXPECT_LT(manager.snapshot()->baseReference.x(), state(0));
+      }
+      EXPECT_TRUE(turningSnapshot->baseReferenceAt(1.0).head<2>().isApprox(state.head<2>(), 1e-12));
+    }
+  }
+}
+
 TEST(ReferenceManager, usesCurrentPoseWhenInsideApproachRadius) {
   const ManipulatorModelInfo info = ridgebackModelInfo();
   auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
@@ -618,6 +713,154 @@ TEST(ReferenceManager, holdsOldReferenceUntilAsynchronousOptimizerResult) {
   manager.preSolverRun(0.2, 1.2, state);
   EXPECT_GT(manager.snapshot()->generation, oldGeneration);
   EXPECT_TRUE(manager.snapshot()->baseHoldPose.isApprox(result.basePose));
+}
+
+TEST(ReferenceManager, staleHoldRequestDoesNotRejectReplacementTarget) {
+  const ManipulatorModelInfo info = ridgebackModelInfo();
+  auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+  config->basePlacement.activate = true;
+  config->basePlacement.approachDistance = 0.5;
+  config->phaseManager.activate = true;
+  config->readyPosture = vector_t::Zero(6);
+  MobileManipulatorReferenceManager manager(config);
+  vector_t oldTarget(7), newTarget(7);
+  oldTarget << 1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 1.0;
+  newTarget << 1.2, 0.1, 0.9, 0.0, 0.0, 0.0, 1.0;
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.0}, {oldTarget}, {vector_t::Zero(8)}));
+  manager.requestHold("STALE_CANCEL", oldTarget);
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.1}, {newTarget}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.1, 1.1, vector_t::Zero(9));
+  EXPECT_FALSE(manager.snapshot()->taskFailed);
+  EXPECT_TRUE(manager.snapshot()->taskTarget.leftEe.translation().isApprox(
+      newTarget.head<3>(), 1e-12));
+}
+
+TEST(ReferenceManager, equivalentQuaternionHoldCancelsThePhysicalTarget) {
+  const ManipulatorModelInfo info = ridgebackModelInfo();
+  auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+  config->basePlacement.activate = true;
+  config->phaseManager.activate = true;
+  config->readyPosture = vector_t::Zero(6);
+  MobileManipulatorReferenceManager manager(config);
+
+  const Eigen::Quaterniond orientation(
+      Eigen::AngleAxisd(3.5, Eigen::Vector3d::UnitZ()));
+  ASSERT_LT(orientation.w(), 0.0);
+  vector_t target(7);
+  target << 1.0, 0.0, 0.8, orientation.coeffs();
+  const vector_t state = vector_t::Zero(9);
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.0}, {target}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.0, 1.0, state);
+
+  manager.requestHold("TASK_CANCELED", target);
+  manager.preSolverRun(0.1, 1.1, state);
+
+  ASSERT_TRUE(manager.snapshot()->taskFailed);
+  EXPECT_EQ(manager.snapshot()->failureReason, "TASK_CANCELED");
+}
+
+TEST(ReferenceManager, optimizerWithoutCallbackTimesOut) {
+  const ManipulatorModelInfo info = ridgebackModelInfo();
+  auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+  config->basePlacement.activate = true;
+  config->basePlacement.mode = BasePlacementMode::OPTIMIZER;
+  config->basePlacement.optimizerResultTimeout = 0.5;
+  config->phaseManager.activate = true;
+  config->readyPosture = vector_t::Zero(6);
+  MobileManipulatorReferenceManager manager(config);
+  auto optimizer = std::make_shared<FakePlacementOptimizer>();
+  manager.setBasePlacementOptimizer(optimizer);
+
+  vector_t target(7);
+  target << 1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 1.0;
+  const vector_t state = vector_t::Zero(9);
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.0}, {target}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.0, 1.0, state);
+  ASSERT_EQ(optimizer->callbacks.size(), 1U);
+
+  manager.preSolverRun(0.6, 1.6, state);
+  ASSERT_TRUE(manager.snapshot()->taskFailed);
+  EXPECT_EQ(manager.snapshot()->failureReason, "OPTIMIZER_RESULT_TIMEOUT");
+}
+
+TEST(ReferenceManager, replacementWaitsForSupersededOptimizerRequest) {
+  const ManipulatorModelInfo info = ridgebackModelInfo();
+  auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+  config->basePlacement.activate = true;
+  config->basePlacement.mode = BasePlacementMode::OPTIMIZER;
+  config->phaseManager.activate = true;
+  config->readyPosture = vector_t::Zero(6);
+  MobileManipulatorReferenceManager manager(config);
+  auto optimizer = std::make_shared<FakePlacementOptimizer>();
+  manager.setBasePlacementOptimizer(optimizer);
+  const vector_t state = vector_t::Zero(9);
+
+  vector_t firstTarget(7), replacementTarget(7);
+  firstTarget << 1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 1.0;
+  replacementTarget << -1.0, 0.2, 0.9, 0.0, 0.0, 0.0, 1.0;
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.0}, {firstTarget}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.0, 1.0, state);
+  ASSERT_EQ(optimizer->requests.size(), 1U);
+
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.1}, {replacementTarget}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.1, 1.1, state);
+  EXPECT_EQ(optimizer->requests.size(), 1U);
+
+  OptimizedBasePlacement supersededResult;
+  supersededResult.success = true;
+  supersededResult.basePose << 0.5, 0.0, 0.0;
+  optimizer->callbacks.front()(supersededResult);
+  manager.preSolverRun(0.2, 1.2, state);
+  ASSERT_EQ(optimizer->requests.size(), 2U);
+  EXPECT_TRUE(optimizer->requests.back().leftEe.translation().isApprox(
+      replacementTarget.head<3>(), 1e-12));
+
+  OptimizedBasePlacement replacementResult;
+  replacementResult.success = true;
+  replacementResult.basePose << -0.6, 0.1, 2.8;
+  optimizer->callbacks.back()(replacementResult);
+  manager.preSolverRun(0.3, 1.3, state);
+  EXPECT_TRUE(manager.snapshot()->baseHoldPose.isApprox(
+      replacementResult.basePose, 1e-12));
+  EXPECT_TRUE(manager.snapshot()->taskTarget.leftEe.translation().isApprox(
+      replacementTarget.head<3>(), 1e-12));
+}
+
+TEST(ReferenceManager, rejectedBusyOptimizerRequestRetriesWithBackoff) {
+  const ManipulatorModelInfo info = ridgebackModelInfo();
+  auto config = std::make_shared<RobotTaskConfig>(info, RobotLayout(info));
+  config->basePlacement.activate = true;
+  config->basePlacement.mode = BasePlacementMode::OPTIMIZER;
+  config->phaseManager.activate = true;
+  config->readyPosture = vector_t::Zero(6);
+  MobileManipulatorReferenceManager manager(config);
+  auto optimizer = std::make_shared<FakePlacementOptimizer>();
+  manager.setBasePlacementOptimizer(optimizer);
+
+  vector_t target(7);
+  target << 1.0, 0.0, 0.8, 0.0, 0.0, 0.0, 1.0;
+  const vector_t state = vector_t::Zero(9);
+  manager.setTargetTrajectories(TargetTrajectories(
+      {0.0}, {target}, {vector_t::Zero(8)}));
+  manager.preSolverRun(0.0, 1.0, state);
+  ASSERT_EQ(optimizer->callbacks.size(), 1U);
+
+  OptimizedBasePlacement rejected;
+  rejected.errorReason = "GOAL_REJECTED";
+  optimizer->callbacks.front()(rejected);
+  manager.preSolverRun(0.01, 1.01, state);
+  EXPECT_EQ(optimizer->requests.size(), 1U);
+  EXPECT_FALSE(manager.snapshot()->taskFailed);
+  manager.preSolverRun(0.05, 1.05, state);
+  EXPECT_EQ(optimizer->requests.size(), 1U);
+  manager.preSolverRun(0.12, 1.12, state);
+  EXPECT_EQ(optimizer->requests.size(), 2U);
 }
 
 TEST(PhaseCosts, haveExactQuadraticDerivativesForFixedSnapshot) {

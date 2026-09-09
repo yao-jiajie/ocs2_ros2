@@ -39,7 +39,10 @@ find_package(ocs2_mobile_manipulator REQUIRED)
 ###########
 
 add_library(${PROJECT_NAME}
+        src/DualArmPlacementNode.cpp
         src/BasePlacementOptimizerActionClient.cpp
+        src/DualArmPlacementOptimizerActionClient.cpp
+        src/DualArmTaskActionServer.cpp
         src/MobileManipulatorTaskActionServer.cpp
         src/MobileManipulatorMpcNode.cpp
 )
@@ -49,6 +52,10 @@ target_include_directories(${PROJECT_NAME}
         "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
 
 ament_target_dependencies(${PROJECT_NAME} ${dependencies})
+
+add_executable(grwv_placement_optimizer src/DualArmPlacementMain.cpp)
+target_link_libraries(grwv_placement_optimizer ${PROJECT_NAME})
+ament_target_dependencies(grwv_placement_optimizer ${dependencies})
 
 # MPC node
 add_executable(mobile_manipulator_mpc_node src/MobileManipulatorMpcNode.cpp)
@@ -78,10 +85,23 @@ install(
         mobile_manipulator_mpc_node
         mobile_manipulator_dummy_mrt_node
         mobile_manipulator_target
+        grwv_placement_optimizer
         DESTINATION lib/${PROJECT_NAME}
 )
 install(DIRECTORY launch rviz
         DESTINATION share/${PROJECT_NAME}/
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_index_cpp REQUIRED)
+  ament_add_gtest(test_dual_placement_action test/testDualArmPlacementAction.cpp TIMEOUT 90)
+  target_link_libraries(test_dual_placement_action ${PROJECT_NAME})
+  ament_target_dependencies(test_dual_placement_action ${dependencies} ament_index_cpp)
+
+  ament_add_gtest(test_dual_arm_task_action test/testDualArmTaskAction.cpp TIMEOUT 30)
+  target_link_libraries(test_dual_arm_task_action ${PROJECT_NAME})
+  ament_target_dependencies(test_dual_arm_task_action ${dependencies} ament_index_cpp)
+endif()
 
 ament_package()

@@ -30,6 +30,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_mobile_manipulator/MobileManipulatorInterface.h>
 #include <ocs2_core/control/ControllerBase.h>
 #include <ocs2_core/misc/LoadData.h>
+#include <ocs2_mobile_manipulator/JointVelocityCommandFilter.h>
+#include <ocs2_mobile_manipulator/dynamics/PlanarBaseIntegration.h>
 #include <ocs2_mobile_manipulator/reference/SimulationTarget.h>
 #include <ocs2_mobile_manipulator_ros/MobileManipulatorDummyVisualization.h>
 #include <ocs2_mpc/SystemObservation.h>
@@ -38,6 +40,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_ros_interfaces/mrt/MRT_ROS_Interface.h>
 
 #include <chrono>
+#include <cmath>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -54,6 +57,73 @@ using namespace ocs2;
 using namespace mobile_manipulator;
 
 namespace {
+
+class CommandFilteredDummyLoop final : public MRT_ROS_Dummy_Loop
+{
+public:
+    CommandFilteredDummyLoop(MRT_ROS_Interface& mrt, scalar_t mrtDesiredFrequency,
+                             scalar_t mpcDesiredFrequency, JointInputLimits limits,
+                             vector_t armAccelerationLimits, vector_t baseAccelerationLimits,
+                             const SystemObservation& initial,
+                             rclcpp::Logger logger)
+        : MRT_ROS_Dummy_Loop(mrt, mrtDesiredFrequency, mpcDesiredFrequency),
+          armStateOffset_(limits.armStateOffset),
+          armInputOffset_(limits.armInputOffset),
+          armDimension_(armAccelerationLimits.size()),
+          planarBase_(limits.armStateOffset == 3 && limits.armInputOffset == 2),
+          filter_(std::move(limits), std::move(armAccelerationLimits),
+                  std::move(baseAccelerationLimits)),
+          previousObservation_(initial), previousApplied_(initial.input),
+          commandPeriod_(1.0 / mrtDesiredFrequency), logger_(std::move(logger)) {}
+
+protected:
+    void modifyObservation(SystemObservation& observation) override
+    {
+        const auto filtered = filter_.filter(previousObservation_.state, observation.input,
+                                             previousApplied_, commandPeriod_);
+        if (!filtered) {
+            observation.input.setZero(previousApplied_.size());
+            updateBaseState(observation);
+            observation.state.segment(armStateOffset_, armDimension_) =
+                previousObservation_.state.segment(armStateOffset_, armDimension_);
+            previousApplied_.setZero();
+            if (!filterFailureReported_) {
+                RCLCPP_ERROR(logger_,
+                    "No feasible acceleration-limited command; base and articulated state are held.");
+                filterFailureReported_ = true;
+            }
+        } else {
+            observation.input = *filtered;
+            updateBaseState(observation);
+            observation.state.segment(armStateOffset_, armDimension_) =
+                previousObservation_.state.segment(armStateOffset_, armDimension_) +
+                commandPeriod_ * observation.input.segment(armInputOffset_, armDimension_);
+            previousApplied_ = observation.input;
+        }
+        previousObservation_ = observation;
+    }
+
+private:
+    void updateBaseState(SystemObservation& observation) const
+    {
+        if (!planarBase_) {
+            return;
+        }
+        observation.state.head<3>() = integratePlanarBasePose(
+            previousObservation_.state.head<3>(), observation.input.head<2>(), commandPeriod_);
+    }
+
+    Eigen::Index armStateOffset_;
+    Eigen::Index armInputOffset_;
+    Eigen::Index armDimension_;
+    bool planarBase_;
+    JointVelocityCommandFilter filter_;
+    SystemObservation previousObservation_;
+    vector_t previousApplied_;
+    scalar_t commandPeriod_;
+    rclcpp::Logger logger_;
+    bool filterFailureReported_ = false;
+};
 
 class InputLimitedController final : public ControllerBase
 {
@@ -360,8 +430,54 @@ int main(int argc, char** argv)
             node, interface);
 
     // Dummy MRT
-    MRT_ROS_Dummy_Loop dummy(mrt, interface.mpcSettings().mrtDesiredFrequency_,
-                             interface.mpcSettings().mpcDesiredFrequency_);
+    SystemObservation initObservation;
+    initObservation.state = interface.getInitialState();
+    initObservation.input.setZero(interface.getManipulatorModelInfo().inputDim);
+    initObservation.time = 0.0;
+
+    if (interface.isDualArm() && interface.getRobotTaskConfig().armMotion.activate) {
+        const auto& limits = interface.getExecutionInputLimits();
+        const auto& names = interface.getManipulatorModelInfo().dofNames;
+        for (Eigen::Index joint = 0; joint < limits.lowerPosition.size(); ++joint) {
+            const scalar_t position = initObservation.state(limits.armStateOffset + joint);
+            if (!std::isfinite(position) || position < limits.lowerPosition(joint) ||
+                position > limits.upperPosition(joint)) {
+                throw std::invalid_argument("Initial simulation joint outside execution bounds: " + names.at(joint));
+            }
+        }
+    }
+
+    std::unique_ptr<MRT_ROS_Dummy_Loop> dummy;
+    if (interface.getRobotTaskConfig().armMotion.activate) {
+        const auto& config = interface.getRobotTaskConfig();
+        vector_t baseAccelerationLimits;
+        if (config.layout.hasPlanarBase()) {
+            baseAccelerationLimits.resize(2);
+            baseAccelerationLimits << config.baseMotion.linearAcceleration,
+                config.baseMotion.angularAcceleration;
+        }
+        dummy = std::make_unique<CommandFilteredDummyLoop>(
+            mrt, interface.mpcSettings().mrtDesiredFrequency_,
+            interface.mpcSettings().mpcDesiredFrequency_,
+            interface.getExecutionInputLimits(),
+            vector_t::Constant(interface.getManipulatorModelInfo().armDim,
+                               interface.getRobotTaskConfig().armMotion.referenceAcceleration),
+            baseAccelerationLimits,
+            initObservation, node->get_logger());
+        if (baseAccelerationLimits.size() != 0) {
+            RCLCPP_INFO(node->get_logger(),
+                        "Command-period acceleration filter enabled: base=[%.3f m/s^2 %.3f rad/s^2], arm=%.3f rad/s^2.",
+                        baseAccelerationLimits(0), baseAccelerationLimits(1),
+                        config.armMotion.referenceAcceleration);
+        } else {
+            RCLCPP_INFO(node->get_logger(), "Command-period articulated acceleration filter enabled: %.3f rad/s^2.",
+                        config.armMotion.referenceAcceleration);
+        }
+    } else {
+        dummy = std::make_unique<MRT_ROS_Dummy_Loop>(
+            mrt, interface.mpcSettings().mrtDesiredFrequency_,
+            interface.mpcSettings().mpcDesiredFrequency_);
+    }
     std::vector<std::shared_ptr<DummyObserver>> observers{dummyVisualization};
     std::shared_ptr<MobileManipulatorDataLogger> dataLogger;
     if (enableDataLogging) {
@@ -376,26 +492,31 @@ int main(int argc, char** argv)
     } else {
         RCLCPP_INFO(node->get_logger(), "Runtime data logging is disabled.");
     }
-    dummy.subscribeObservers(observers);
-
-    // initial state
-    SystemObservation initObservation;
-    initObservation.state = interface.getInitialState();
-    initObservation.input.setZero(interface.getManipulatorModelInfo().inputDim);
-    initObservation.time = 0.0;
+    dummy->subscribeObservers(observers);
 
     // initial command
     vector_t initTarget;
     if (interface.isDualArm())
     {
         initTarget.resize(14);
-        // First arm target: (0.0, 0.5, 1.0)
-        initTarget.head(3) << 0.0, 0.5, 1.0;
-        // Second arm target: (0.0, -0.5, 1.0)
-        initTarget.segment(3, 4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
-        // Quaternion for both arms (identity quaternion)
-        initTarget.segment(7, 3) << 0.0, -0.5, 1.0;
-        initTarget.tail(4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
+        const auto dualTargets = mobile_manipulator::loadDualArmSimulationTargets(taskFile);
+        if (dualTargets) {
+            for (size_t hand = 0; hand < dualTargets->size(); ++hand) {
+                const auto& target = dualTargets->at(hand);
+                initTarget.segment<3>(7 * hand) = target.position;
+                initTarget.segment<4>(7 * hand + 3) = target.orientation.coeffs();
+                RCLCPP_INFO(node->get_logger(),
+                    "simulation_dual_ee_target hand=%zu frame_id=%s position=[%.12f %.12f %.12f] "
+                    "quaternion=[%.12f %.12f %.12f %.12f] source=dummy_mrt",
+                    hand, target.frameId.c_str(), target.position.x(), target.position.y(), target.position.z(),
+                    target.orientation.x(), target.orientation.y(), target.orientation.z(), target.orientation.w());
+            }
+        } else {
+            initTarget.head(3) << 0.0, 0.5, 1.0;
+            initTarget.segment(3, 4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
+            initTarget.segment(7, 3) << 0.0, -0.5, 1.0;
+            initTarget.tail(4) << Eigen::Quaternion<scalar_t>(1, 0, 0, 0).coeffs();
+        }
     }
     else
     {
@@ -433,10 +554,10 @@ int main(int argc, char** argv)
 
     // Run dummy (loops while ros is ok)
     if (verboseLoopOutput) {
-        dummy.run(initObservation, initTargetTrajectories);
+        dummy->run(initObservation, initTargetTrajectories);
     } else {
         ScopedCoutSilencer silenceLoopOutput;
-        dummy.run(initObservation, initTargetTrajectories);
+        dummy->run(initObservation, initTargetTrajectories);
     }
 
     // Successful exit

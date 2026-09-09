@@ -46,6 +46,8 @@ add_library(${PROJECT_NAME}
         src/reference/BasePlacementPlanner.cpp
         src/reference/PhaseManager.cpp
         src/reference/ArmReferencePlanner.cpp
+        src/reference/DualArmPlacementPlanner.cpp
+        src/reference/EndEffectorReference.cpp
         src/reference/PredictionHorizonSchedule.cpp
         src/reference/SimulationTarget.cpp
         src/reference/YawReference.cpp
@@ -107,6 +109,7 @@ if (BUILD_TESTING)
             test/testPredictionHorizonScheduling.cpp
             test/testSimulationTarget.cpp
             test/testArmReference.cpp
+            test/testEndEffectorReference.cpp
     )
     target_include_directories(${PROJECT_NAME}_test PRIVATE
             test/include
@@ -132,12 +135,16 @@ if (BUILD_TESTING)
 
     ament_add_gtest(${PROJECT_NAME}_grwv_test
             test/testGrwvModel.cpp
+            test/testGrwvStartup.cpp
+            test/testGrwvReference.cpp
+            test/testDualArmPlacement.cpp
     )
     target_include_directories(${PROJECT_NAME}_grwv_test PRIVATE
             ${PROJECT_BINARY_DIR}/include
     )
     ament_target_dependencies(${PROJECT_NAME}_grwv_test ${dependencies} ocs2_robotic_assets)
     target_link_libraries(${PROJECT_NAME}_grwv_test ${PROJECT_NAME})
+    set_tests_properties(${PROJECT_NAME}_grwv_test PROPERTIES TIMEOUT 180)
 
     ament_add_gtest(${PROJECT_NAME}_agilebot_gbt_c12a_test
             test/testAgilebotGbtC12aModel.cpp

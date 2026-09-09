@@ -65,7 +65,7 @@ BaseReference BaseReferenceGenerator::generate(
         std::abs(wrapAngle(forwardYaw - currentBasePose.z()));
     const scalar_t reverseError =
         std::abs(wrapAngle(reverseYaw - currentBasePose.z()));
-    reference.approach_yaw = forwardError <= reverseError ? forwardYaw : reverseYaw;
+    reference.approach_yaw = !settings_.allowReverseApproach || forwardError <= reverseError ? forwardYaw : reverseYaw;
   }
   return reference;
 }

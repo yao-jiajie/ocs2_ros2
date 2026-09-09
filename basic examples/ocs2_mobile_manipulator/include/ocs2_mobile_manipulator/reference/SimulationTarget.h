@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <optional>
 #include <string>
 
@@ -8,7 +9,7 @@
 namespace ocs2::mobile_manipulator {
 
 /**
- * Deterministic single-arm target shared by the Dummy MRT and RViz marker.
+ * Deterministic end-effector target shared by the Dummy MRT and RViz marker.
  *
  * The pose is expressed in frameId. placementMode is diagnostic only: it must
  * never affect position or orientation.
@@ -26,5 +27,7 @@ struct SimulationTarget {
  * are invalid. basePlacement.mode is intentionally not part of the pose logic.
  */
 std::optional<SimulationTarget> loadSimulationTarget(const std::string& taskFile);
+
+std::optional<std::array<SimulationTarget, 2>> loadDualArmSimulationTargets(const std::string& taskFile);
 
 }  // namespace ocs2::mobile_manipulator

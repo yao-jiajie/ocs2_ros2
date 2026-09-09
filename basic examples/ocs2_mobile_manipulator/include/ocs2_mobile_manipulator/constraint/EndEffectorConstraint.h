@@ -30,6 +30,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #pragma once
 
 #include <memory>
+#include <array>
 
 #include <ocs2_pinocchio_interface/PinocchioEndEffectorKinematics.h>
 #include <ocs2_robotic_tools/end_effector/EndEffectorKinematics.h>
@@ -71,6 +72,7 @@ namespace ocs2::mobile_manipulator
         std::pair<vector_t, quaternion_t> interpolateEndEffectorPose(scalar_t time) const;
         
         // Dual-arm mode target trajectory interpolation
+        std::array<std::pair<vector_t, quaternion_t>, 2> interpolateDualArmPose(scalar_t time) const;
         std::pair<vector_t, quaternion_t> interpolateLeftArmPose(scalar_t time) const;
         std::pair<vector_t, quaternion_t> interpolateRightArmPose(scalar_t time) const;
 

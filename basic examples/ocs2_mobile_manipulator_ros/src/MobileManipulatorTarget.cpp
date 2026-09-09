@@ -164,6 +164,8 @@ int main(int argc, char* argv[])
     bool dualArmMode = readDualArmModeFromTaskFile(taskFile);
     const auto simulationTarget =
         mobile_manipulator::loadSimulationTarget(taskFile);
+    const auto dualSimulationTargets =
+        mobile_manipulator::loadDualArmSimulationTargets(taskFile);
 
     bool enableDynamicFrame = false;
     if (node->has_parameter("enableDynamicFrame"))
@@ -202,10 +204,29 @@ int main(int argc, char* argv[])
 
     if (dualArmMode)
     {
+        if (dualSimulationTargets) {
+            markerFrame = dualSimulationTargets->front().frameId;
+        }
         // Create dual arm interactive marker
         RCLCPP_INFO(node->get_logger(), "Dual arm mode enabled - creating dual arm interactive markers");
         UnifiedTargetTrajectoriesInteractiveMarker targetPoseCommand(node, robotName,
                                                                      &dualArmGoalPoseToTargetTrajectories, 10.0, markerFrame);
+
+        if (dualSimulationTargets) {
+            const std::array<IMarkerControl::ArmType, 2> arms{
+                IMarkerControl::ArmType::LEFT, IMarkerControl::ArmType::RIGHT};
+            const std::array<std::string, 2> markerNames{"LeftArmGoal", "RightArmGoal"};
+            for (size_t hand = 0; hand < dualSimulationTargets->size(); ++hand) {
+                const auto& target = dualSimulationTargets->at(hand);
+                targetPoseCommand.setDualArmPose(arms[hand], target.position, target.orientation);
+                targetPoseCommand.updateMarkerDisplay(markerNames[hand], target.position, target.orientation);
+                RCLCPP_INFO(node->get_logger(),
+                    "simulation_dual_ee_target hand=%zu frame_id=%s position=[%.12f %.12f %.12f] "
+                    "quaternion=[%.12f %.12f %.12f %.12f] source=rviz_marker",
+                    hand, target.frameId.c_str(), target.position.x(), target.position.y(), target.position.z(),
+                    target.orientation.x(), target.orientation.y(), target.orientation.z(), target.orientation.w());
+            }
+        }
 
         if (enableJoystick)
         {

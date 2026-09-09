@@ -27,6 +27,8 @@
     <depend>ocs2_ros_interfaces</depend>
     <depend>ocs2_robotic_assets</depend>
     <exec_depend>ridgeback_ur5_moveit_config</exec_depend>
+    <test_depend>ament_cmake_gtest</test_depend>
+    <test_depend>ament_index_cpp</test_depend>
 
     <export>
         <build_type>ament_cmake</build_type>

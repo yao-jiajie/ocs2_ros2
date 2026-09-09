@@ -6,7 +6,7 @@ namespace ocs2::mobile_manipulator {
 
 BasePlacementResult BasePlacementPlanner::plan(const MobileManipulatorTarget& target) const {
   BasePlacementResult result;
-  if (!settings_.activate || target.dualArm) {
+  if (!settings_.activate) {
     return result;
   }
 
@@ -17,6 +17,10 @@ BasePlacementResult BasePlacementPlanner::plan(const MobileManipulatorTarget& ta
       result.valid = result.basePose.allFinite();
       return result;
     }
+  }
+
+  if (target.dualArm) {
+    return result;
   }
 
   // Existing fixed-offset behavior is deliberately retained as the fallback.

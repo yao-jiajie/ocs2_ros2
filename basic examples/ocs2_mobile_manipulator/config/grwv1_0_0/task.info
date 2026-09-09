@@ -125,9 +125,9 @@ initialState
 
   arm
   {
-    (0,0)   0.0   ; lift_lower_joint
+    (0,0)  -0.3   ; lift_lower_joint
     (1,0)   1.0   ; lift_upper_joint
-    (2,0)   0.0   ; waist_pitch_joint
+    (2,0)  -0.2   ; waist_pitch_joint
     (3,0)   0.0   ; waist_roll_joint
     (4,0)   0.0   ; waist_yaw_joint
     (5,0)   0.0   ; head_yaw_joint
@@ -178,9 +178,9 @@ inputCost
 
       wheelBasedMobileManipulator
       {
-        scaling 1e-2
+        scaling 1.0
 
-        (0,0)  2.5
+        (0,0)  5.0
         (1,1)  2.5
       }
     }
@@ -242,6 +242,172 @@ finalEndEffector
   {
     muPosition      50.0
     muOrientation   50.0
+  }
+}
+
+; Batch3 staged dual-arm execution. Base placement must come from the
+; OptimizeDualPlacement Action; no single-EE fixed offset fallback is valid.
+basePlacement
+{
+  activate true
+  mode optimizer
+  lineOfSightYaw false
+  allowReverseApproach false
+  approachYawTolerance 0.10
+  approachYawReleaseBand 0.10
+  optimizerResultTimeout 5.0
+  approachDistance 0.50
+  yawAlignmentDistance 0.20
+}
+
+phaseManager
+{
+  activate true
+  predictionHorizonScheduling true
+  enterDistance 0.15
+  stableCycles 5
+  readyStableCycles 3
+  transitionTime 0.60
+  prepareTransitionTime 2.0
+  progressLead 0.10
+  prepareMinLeadDistance 0.10
+  prepareReferenceSpeed 0.20
+  progressEpsilon 0.05
+  yawTransitionStartDistance 0.15
+  yawTransitionTime 0.60
+  manipulationDistance 0.03
+  manipulationYaw 0.05
+}
+
+baseMotion
+{
+  linearAcceleration 0.5
+  angularAcceleration 1.0
+}
+
+; Transport/pending posture. Once placement succeeds, PREPARE uses the
+; optimizer-selected preparation_posture with the chosen torso hypothesis.
+readyPosture
+{
+  q
+  {
+    (0,0)  -0.3
+    (1,0)   0.5
+    (2,0)  -0.2
+    (3,0)   0.0
+    (4,0)   0.0
+    (5,0)   0.0
+    (6,0)   0.0
+    (7,0)   0.6
+    (8,0)   0.05
+    (9,0)   0.0
+    (10,0) -1.6
+    (11,0)  0.0
+    (12,0)  0.0
+    (13,0)  0.0
+    (14,0)  0.6
+    (15,0) -0.05
+    (16,0)  0.0
+    (17,0) -1.6
+    (18,0)  0.0
+    (19,0)  0.0
+    (20,0)  0.0
+  }
+}
+
+baseTrackingCost
+{
+  Q
+  {
+    (0,0) 20.0
+    (1,1) 20.0
+    (2,2) 10.0
+  }
+}
+
+readyPostureCost
+{
+  Q
+  {
+    (0,0) 2.0
+    (1,1) 2.0
+    (2,2) 2.0
+    (3,3) 2.0
+    (4,4) 2.0
+    (5,5) 0.5
+    (6,6) 0.5
+    (7,7) 2.0
+    (8,8) 2.0
+    (9,9) 2.0
+    (10,10) 2.0
+    (11,11) 2.0
+    (12,12) 2.0
+    (13,13) 2.0
+    (14,14) 2.0
+    (15,15) 2.0
+    (16,16) 2.0
+    (17,17) 2.0
+    (18,18) 2.0
+    (19,19) 2.0
+    (20,20) 2.0
+  }
+}
+
+phaseWeights
+{
+  approach
+  {
+    base 1.0
+    ready 6.0
+    ee 0.0
+    finalEe 0.0
+  }
+  prepare
+  {
+    base 1.0
+    ready 1.0
+    ee 0.0
+    finalEe 0.0
+  }
+  manipulate
+  {
+    base 1.0
+    ready 0.10
+    ee 1.0
+    finalEe 1.0
+  }
+}
+
+armMotion
+{
+  activate true
+  referenceVelocity 0.4
+  referenceAcceleration 0.8
+  positionMargin 0.02
+  preparePositionTolerance 0.12
+  prepareVelocityTolerance 0.15
+  executionRatioMin 0.10
+  trackingErrorSoft 0.10
+  trackingErrorHard 0.35
+  referenceLeadMax 0.25
+  timeout 30.0
+}
+
+simulation
+{
+  dualArmTargets
+  {
+    frameId world
+    left
+    {
+      position { x 1.363113836314999 y 0.500352132070167 z 0.845140244733273 }
+      orientation { x 0.236354029829990 y -0.624190519450302 z -0.073112869167730 w 0.741065095908280 }
+    }
+    right
+    {
+      position { x 1.363113838279619 y -0.500352132600446 z 0.845140244510041 }
+      orientation { x -0.236354029829990 y -0.624190519450302 z 0.073112869167730 w 0.741065095908280 }
+    }
   }
 }
 

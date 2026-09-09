@@ -41,7 +41,7 @@ YawReferenceResult computeYawReference(
     const Eigen::Vector3d& approachPose,
     const Eigen::Vector3d& manipulationPose,
     scalar_t nominalYaw, scalar_t manipulationDistance,
-    scalar_t yawAlignmentDistance) {
+    scalar_t yawAlignmentDistance, bool allowReverseApproach) {
   YawReferenceResult result;
   result.losYaw = wrapAngle(nominalYaw);
   result.manipulationYaw = wrapAngle(manipulationPose.z());
@@ -62,7 +62,7 @@ YawReferenceResult computeYawReference(
   if (displacement.squaredNorm() > 1e-12) {
     const scalar_t forwardYaw = std::atan2(displacement.y(), displacement.x());
     const scalar_t reverseYaw = wrapAngle(forwardYaw + M_PI);
-    result.selectedReverse =
+    result.selectedReverse = allowReverseApproach &&
         std::abs(wrapAngle(reverseYaw - currentBasePose.z())) <
         std::abs(wrapAngle(forwardYaw - currentBasePose.z()));
     result.losYaw = result.selectedReverse ? reverseYaw : forwardYaw;

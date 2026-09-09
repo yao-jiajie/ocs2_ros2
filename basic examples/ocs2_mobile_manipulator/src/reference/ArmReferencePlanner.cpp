@@ -62,15 +62,11 @@ scalar_t ArmReferenceTrajectory::projectTime(
   return refined.second < bestDistance ? refined.first : bestTime;
 }
 Eigen::Isometry3d ArmReferenceTrajectory::endEffector(scalar_t time) const {
-  if (eeSamples.empty()) throw std::logic_error("Joint-only trajectory has no EE reference");
-  if (time<=sampleTimes.front()) return eeSamples.front();
-  if (time>=sampleTimes.back()) return eeSamples.back();
-  const size_t hi=std::upper_bound(sampleTimes.begin(),sampleTimes.end(),time)-sampleTimes.begin();
-  const double a=(time-sampleTimes[hi-1])/(sampleTimes[hi]-sampleTimes[hi-1]);
-  Eigen::Isometry3d pose=Eigen::Isometry3d::Identity();
-  pose.translation()=(1-a)*eeSamples[hi-1].translation()+a*eeSamples[hi].translation();
-  pose.linear()=Eigen::Quaterniond(eeSamples[hi-1].linear()).slerp(a,Eigen::Quaterniond(eeSamples[hi].linear())).toRotationMatrix();
-  return pose;
+  return endEffector(time, 0);
+}
+Eigen::Isometry3d ArmReferenceTrajectory::endEffector(scalar_t time, size_t index) const {
+  if (endEffectorReferences.empty()) throw std::logic_error("Joint-only trajectory has no EE reference");
+  return endEffectorReferences.evaluate(time, index);
 }
 
 ArmReferencePlanner::ArmReferencePlanner(PinocchioInterface pinocchio,
@@ -81,14 +77,30 @@ ArmReferencePlanner::ArmReferencePlanner(PinocchioInterface pinocchio,
   upper_.array()-=config_->armMotion.positionMargin;
 }
 Eigen::Isometry3d ArmReferencePlanner::forwardKinematics(const vector_t& state) const {
+  return endEffectorPoses(state).front();
+}
+std::vector<Eigen::Isometry3d> ArmReferencePlanner::endEffectorPoses(const vector_t& state) const {
+  if (state.size() != config_->modelInfo.stateDim || !state.allFinite()) {
+    throw std::invalid_argument("FK requires a finite full robot state.");
+  }
   auto pin=pinocchio_;
   MobileManipulatorPinocchioMapping mapping(config_->modelInfo);
   pinocchio::forwardKinematics(pin.getModel(),pin.getData(),mapping.getPinocchioJointPosition(state));
   pinocchio::updateFramePlacements(pin.getModel(),pin.getData());
-  const auto& frame=pin.getData().oMf[pin.getModel().getFrameId(config_->modelInfo.eeFrame)];
-  Eigen::Isometry3d pose=Eigen::Isometry3d::Identity();
-  pose.translation()=frame.translation();pose.linear()=frame.rotation();
-  return pose;
+  std::vector<Eigen::Isometry3d> poses;
+  const size_t count = config_->dualArmMode ? 2 : 1;
+  poses.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    const auto& name = i == 0 ? config_->modelInfo.eeFrame : config_->modelInfo.eeFrame1;
+    const auto id = pin.getModel().getFrameId(name);
+    if (id >= pin.getModel().frames.size()) throw std::invalid_argument("Unknown end-effector frame: " + name);
+    const auto& frame = pin.getData().oMf[id];
+    Eigen::Isometry3d pose = Eigen::Isometry3d::Identity();
+    pose.translation() = frame.translation();
+    pose.linear() = frame.rotation();
+    poses.push_back(pose);
+  }
+  return poses;
 }
 vector_t ArmReferencePlanner::nearestEquivalent(const vector_t& candidate, const vector_t& seed) const {
   if(candidate.size()!=lower_.size() || seed.size()!=lower_.size() || !candidate.allFinite()) return {};
@@ -103,6 +115,7 @@ vector_t ArmReferencePlanner::nearestEquivalent(const vector_t& candidate, const
 }
 vector_t ArmReferencePlanner::solveGoal(const Eigen::Vector3d& base,
     const Eigen::Isometry3d& target, const vector_t& seed, const vector_t& optimizerGoal) const {
+  if (config_->dualArmMode) throw std::logic_error("Single-target IK cannot solve a dual-arm task.");
   vector_t state=vector_t::Zero(config_->modelInfo.stateDim);state.head<3>()=base;
   // A supplied IK is validated and its equivalent representation is selected once.
   if(optimizerGoal.size()) {
@@ -150,6 +163,99 @@ vector_t ArmReferencePlanner::solveGoal(const Eigen::Vector3d& base,
   }
   return best;
 }
+vector_t ArmReferencePlanner::solveDualArmGoal(
+    const Eigen::Vector3d& base, const Eigen::Isometry3d& leftTarget,
+    const Eigen::Isometry3d& rightTarget, const vector_t& seed,
+    const vector_t& optimizerGoal) const {
+  if (!config_->dualArmMode) {
+    throw std::logic_error("Dual-target IK requires a dual-arm task.");
+  }
+  if (!base.allFinite() || seed.size() != lower_.size() || !seed.allFinite() ||
+      optimizerGoal.size() != lower_.size() || !optimizerGoal.allFinite()) {
+    return {};
+  }
+
+  vector_t anchor = nearestEquivalent(optimizerGoal, seed);
+  if (anchor.size() == 0) {
+    return {};
+  }
+  vector_t q = anchor.cwiseMax(lower_).cwiseMin(upper_);
+  vector_t state = vector_t::Zero(config_->modelInfo.stateDim);
+  state.head<3>() = base;
+  auto pin = pinocchio_;
+  MobileManipulatorPinocchioMapping mapping(config_->modelInfo);
+  const auto leftFrame = pin.getModel().getFrameId(config_->modelInfo.eeFrame);
+  const auto rightFrame = pin.getModel().getFrameId(config_->modelInfo.eeFrame1);
+  if (leftFrame >= pin.getModel().frames.size() || rightFrame >= pin.getModel().frames.size()) {
+    return {};
+  }
+
+  constexpr scalar_t damping = 1e-5;
+  constexpr scalar_t anchorWeight = 1e-4;
+  const auto objective = [&](const vector_t& candidate, vector_t* errorOutput) {
+    state.tail(candidate.size()) = candidate;
+    const auto poses = endEffectorPoses(state);
+    vector_t error(12);
+    error.head<6>() = poseError(poses[0], leftTarget);
+    error.tail<6>() = poseError(poses[1], rightTarget);
+    if (errorOutput) {
+      *errorOutput = error;
+    }
+    return error.squaredNorm() + anchorWeight * (candidate - anchor).squaredNorm();
+  };
+
+  for (int iteration = 0; iteration < 160; ++iteration) {
+    vector_t error;
+    const scalar_t currentObjective = objective(q, &error);
+    if (error.head<6>().norm() < 1e-5 && error.tail<6>().norm() < 1e-5) {
+      return nearestEquivalent(q, seed);
+    }
+
+    state.tail(q.size()) = q;
+    const vector_t position = mapping.getPinocchioJointPosition(state);
+    pinocchio::computeJointJacobians(pin.getModel(), pin.getData(), position);
+    pinocchio::updateFramePlacements(pin.getModel(), pin.getData());
+    matrix_t jacobian = matrix_t::Zero(12, q.size());
+    matrix_t full = matrix_t::Zero(6, pin.getModel().nv);
+    pinocchio::getFrameJacobian(pin.getModel(), pin.getData(), leftFrame,
+                                pinocchio::LOCAL_WORLD_ALIGNED, full);
+    jacobian.topRows<6>() = full.rightCols(q.size());
+    full.setZero();
+    pinocchio::getFrameJacobian(pin.getModel(), pin.getData(), rightFrame,
+                                pinocchio::LOCAL_WORLD_ALIGNED, full);
+    jacobian.bottomRows<6>() = full.rightCols(q.size());
+
+    matrix_t normal = jacobian.transpose() * jacobian;
+    normal.diagonal().array() += damping + anchorWeight;
+    vector_t step = normal.ldlt().solve(
+        jacobian.transpose() * error + anchorWeight * (anchor - q));
+    if (!step.allFinite()) {
+      return {};
+    }
+    step *= std::min(scalar_t{1.0}, scalar_t{0.2} /
+        std::max(scalar_t{1e-12}, step.cwiseAbs().maxCoeff()));
+
+    bool accepted = false;
+    for (scalar_t alpha = 1.0; alpha >= 0.03125; alpha *= 0.5) {
+      const vector_t trial = (q + alpha * step).cwiseMax(lower_).cwiseMin(upper_);
+      if (objective(trial, nullptr) < currentObjective) {
+        q = trial;
+        accepted = true;
+        break;
+      }
+    }
+    if (!accepted) {
+      break;
+    }
+  }
+
+  vector_t error;
+  objective(q, &error);
+  if (error.head<6>().norm() < 1e-3 && error.tail<6>().norm() < 1e-3) {
+    return nearestEquivalent(q, seed);
+  }
+  return {};
+}
 std::shared_ptr<const ArmReferenceTrajectory> ArmReferencePlanner::plan(
     scalar_t time,const vector_t& state,const vector_t& velocity,const vector_t& goal,
     const Eigen::Vector3d& baseGoal,bool includeEndEffector) const {
@@ -175,6 +281,10 @@ std::shared_ptr<const ArmReferenceTrajectory> ArmReferencePlanner::plan(
   if(!valid || trajectory->duration>settings.timeout) return nullptr;
   if(includeEndEffector) {
     const int count=std::max(2,int(std::ceil(trajectory->duration/0.02)));
+    scalar_array_t sampleTimes;
+    std::vector<EndEffectorPoseSamples> samples(config_->dualArmMode ? 2 : 1);
+    samples.front().frame = config_->modelInfo.eeFrame;
+    if (config_->dualArmMode) samples[1].frame = config_->modelInfo.eeFrame1;
     const Eigen::Vector3d initialBase=config_->layout.getBasePose(state);
     Eigen::Vector3d delta=baseGoal-initialBase;
     delta.z()=std::atan2(std::sin(delta.z()),std::cos(delta.z()));
@@ -183,9 +293,11 @@ std::shared_ptr<const ArmReferenceTrajectory> ArmReferencePlanner::plan(
       vector_t reference=state;
       reference.head<3>()=initialBase+blend(double(i)/count)*delta;
       reference.tail(goal.size())=trajectory->position(t);
-      trajectory->sampleTimes.push_back(t);
-      trajectory->eeSamples.push_back(forwardKinematics(reference));
+      sampleTimes.push_back(t);
+      const auto poses = endEffectorPoses(reference);
+      for (size_t j = 0; j < poses.size(); ++j) samples[j].poses.push_back(poses[j]);
     }
+    trajectory->endEffectorReferences = EndEffectorReference(std::move(sampleTimes), std::move(samples));
   }
   return trajectory;
 }

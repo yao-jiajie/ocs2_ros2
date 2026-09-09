@@ -1,6 +1,7 @@
 #include "ocs2_mobile_manipulator/reference/SimulationTarget.h"
 
 #include <cmath>
+#include <stdexcept>
 
 #include <boost/property_tree/info_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -59,6 +60,49 @@ std::optional<SimulationTarget> loadSimulationTarget(const std::string& taskFile
     return target;
   } catch (const std::exception&) {
     return std::nullopt;
+  }
+}
+
+std::optional<std::array<SimulationTarget, 2>> loadDualArmSimulationTargets(const std::string& taskFile) {
+  try {
+    boost::property_tree::ptree settings;
+    boost::property_tree::read_info(taskFile, settings);
+    const bool staged = settings.get<bool>("basePlacement.activate", false) &&
+                        settings.get<bool>("phaseManager.activate", false);
+    const bool dualArm = settings.get<bool>("endEffector.dualArmMode", false) ||
+                         settings.get<bool>("finalEndEffector.dualArmMode", false);
+    if (!staged || !dualArm) {
+      return std::nullopt;
+    }
+    const auto& targets = settings.get_child("simulation.dualArmTargets");
+    const auto frame = targets.get<std::string>("frameId");
+    if (frame != "world") {
+      throw std::invalid_argument("Dual simulation targets must be expressed in world.");
+    }
+    std::array<SimulationTarget, 2> result;
+    const std::array<std::string, 2> hands{"left", "right"};
+    for (size_t hand = 0; hand < hands.size(); ++hand) {
+      const auto& pose = targets.get_child(hands[hand]);
+      auto& target = result[hand];
+      target.frameId = frame;
+      target.placementMode = settings.get<std::string>("basePlacement.mode");
+      target.position << pose.get<double>("position.x"), pose.get<double>("position.y"),
+                         pose.get<double>("position.z");
+      target.orientation = Eigen::Quaterniond(pose.get<double>("orientation.w"),
+          pose.get<double>("orientation.x"), pose.get<double>("orientation.y"),
+          pose.get<double>("orientation.z"));
+      if (!target.position.allFinite() || !target.orientation.coeffs().allFinite() ||
+          std::abs(target.orientation.norm() - 1.0) > 1e-3) {
+        throw std::invalid_argument("Dual simulation targets require finite positions and unit quaternions.");
+      }
+      target.orientation.normalize();
+      if (target.orientation.w() < 0.0) {
+        target.orientation.coeffs() *= -1.0;
+      }
+    }
+    return result;
+  } catch (const std::exception& error) {
+    throw std::invalid_argument(std::string("Invalid staged dual-arm simulation targets: ") + error.what());
   }
 }
 

@@ -56,9 +56,41 @@ std::shared_ptr<const RobotTaskConfig> loadRobotTaskConfig(
   }
   config->basePlacement.lineOfSightYaw =
       pt.get<bool>("basePlacement.lineOfSightYaw", false);
+  config->basePlacement.allowReverseApproach =
+      pt.get<bool>("basePlacement.allowReverseApproach", true);
+  config->basePlacement.approachYawTolerance =
+      pt.get<scalar_t>("basePlacement.approachYawTolerance", 0.10);
+  if (!std::isfinite(config->basePlacement.approachYawTolerance) ||
+      config->basePlacement.approachYawTolerance <= 0.0 || config->basePlacement.approachYawTolerance > M_PI) {
+    throw std::invalid_argument("basePlacement.approachYawTolerance must be finite and in (0, pi].");
+  }
+  config->basePlacement.approachYawReleaseBand =
+      pt.get<scalar_t>("basePlacement.approachYawReleaseBand",
+                      std::min(scalar_t{0.10}, config->basePlacement.approachYawTolerance));
+  if (!std::isfinite(config->basePlacement.approachYawReleaseBand) ||
+      config->basePlacement.approachYawReleaseBand <= 0.0 ||
+      config->basePlacement.approachYawReleaseBand > config->basePlacement.approachYawTolerance) {
+    throw std::invalid_argument(
+        "basePlacement.approachYawReleaseBand must be finite, positive, and no greater than approachYawTolerance.");
+  }
+  config->basePlacement.optimizerResultTimeout =
+      pt.get<scalar_t>("basePlacement.optimizerResultTimeout", 5.0);
+  if (!std::isfinite(config->basePlacement.optimizerResultTimeout) ||
+      config->basePlacement.optimizerResultTimeout <= 0.0) {
+    throw std::invalid_argument("basePlacement.optimizerResultTimeout must be finite and positive.");
+  }
   config->phaseManager.activate = pt.get<bool>("phaseManager.activate", false);
   config->phaseManager.predictionHorizonScheduling = pt.get<bool>(
       "phaseManager.predictionHorizonScheduling", false);
+  auto& base = config->baseMotion;
+  base.linearAcceleration =
+      pt.get<scalar_t>("baseMotion.linearAcceleration", base.linearAcceleration);
+  base.angularAcceleration =
+      pt.get<scalar_t>("baseMotion.angularAcceleration", base.angularAcceleration);
+  if (!std::isfinite(base.linearAcceleration) || base.linearAcceleration <= 0.0 ||
+      !std::isfinite(base.angularAcceleration) || base.angularAcceleration <= 0.0) {
+    throw std::invalid_argument("baseMotion acceleration limits must be finite and positive.");
+  }
   auto& arm = config->armMotion;
   arm.activate = pt.get<bool>("armMotion.activate", false);
   arm.referenceVelocity = pt.get<scalar_t>("armMotion.referenceVelocity", arm.referenceVelocity);
@@ -92,26 +124,29 @@ std::shared_ptr<const RobotTaskConfig> loadRobotTaskConfig(
       !config->layout.hasPlanarBase()) {
     throw std::invalid_argument("V1 phase management requires a wheel-based mobile manipulator.");
   }
-  if (config->dualArmMode) {
-    throw std::invalid_argument("V1 phase management currently supports a single end effector only.");
+  if (config->dualArmMode && config->basePlacement.mode != BasePlacementMode::OPTIMIZER) {
+    throw std::invalid_argument(
+        "Dual-arm phase management requires optimizer base placement; fixed_offset is single-arm only.");
   }
 
-  Eigen::Vector3d position;
-  position.x() = pt.get<scalar_t>("basePlacement.eeOffset.x");
-  position.y() = pt.get<scalar_t>("basePlacement.eeOffset.y");
-  position.z() = pt.get<scalar_t>("basePlacement.eeOffset.z");
-  const scalar_t roll = pt.get<scalar_t>("basePlacement.eeOffset.roll", 0.0);
-  const scalar_t pitch = pt.get<scalar_t>("basePlacement.eeOffset.pitch", 0.0);
-  const scalar_t yaw = pt.get<scalar_t>("basePlacement.eeOffset.yaw", 0.0);
-  if (!position.allFinite() || !std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw)) {
-    throw std::invalid_argument("basePlacement.eeOffset must contain finite values.");
+  if (!config->dualArmMode || config->basePlacement.mode == BasePlacementMode::FIXED_OFFSET) {
+    Eigen::Vector3d position;
+    position.x() = pt.get<scalar_t>("basePlacement.eeOffset.x");
+    position.y() = pt.get<scalar_t>("basePlacement.eeOffset.y");
+    position.z() = pt.get<scalar_t>("basePlacement.eeOffset.z");
+    const scalar_t roll = pt.get<scalar_t>("basePlacement.eeOffset.roll", 0.0);
+    const scalar_t pitch = pt.get<scalar_t>("basePlacement.eeOffset.pitch", 0.0);
+    const scalar_t yaw = pt.get<scalar_t>("basePlacement.eeOffset.yaw", 0.0);
+    if (!position.allFinite() || !std::isfinite(roll) || !std::isfinite(pitch) || !std::isfinite(yaw)) {
+      throw std::invalid_argument("basePlacement.eeOffset must contain finite values.");
+    }
+    config->basePlacement.baseToEeNominal = Eigen::Isometry3d::Identity();
+    config->basePlacement.baseToEeNominal.translation() = position;
+    config->basePlacement.baseToEeNominal.linear() =
+        (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
+         Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
+         Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
   }
-  config->basePlacement.baseToEeNominal = Eigen::Isometry3d::Identity();
-  config->basePlacement.baseToEeNominal.translation() = position;
-  config->basePlacement.baseToEeNominal.linear() =
-      (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()) *
-       Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY()) *
-       Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
   config->basePlacement.approachDistance =
       pt.get<scalar_t>("basePlacement.approachDistance", config->basePlacement.approachDistance);
   if (!std::isfinite(config->basePlacement.approachDistance) ||

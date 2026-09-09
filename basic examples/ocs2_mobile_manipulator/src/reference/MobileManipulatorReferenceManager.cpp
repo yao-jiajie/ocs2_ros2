@@ -11,6 +11,8 @@
 namespace ocs2::mobile_manipulator {
 namespace {
 
+constexpr scalar_t kOptimizerRetryDelay = 0.1;
+
 PhaseWeights interpolate(const PhaseWeights& from, const PhaseWeights& to, scalar_t progress) {
   const auto blend = [progress](scalar_t lhs, scalar_t rhs) {
     return (1.0 - progress) * lhs + progress * rhs;
@@ -23,6 +25,34 @@ PhaseWeights interpolate(const PhaseWeights& from, const PhaseWeights& to, scala
 
 scalar_t wrappedYawError(scalar_t lhs, scalar_t rhs) {
   return std::atan2(std::sin(lhs - rhs), std::cos(lhs - rhs));
+}
+
+bool sameTaskTarget(const vector_t& lhs, const vector_t& rhs, bool dualArm,
+                    scalar_t tolerance = 1e-9) {
+  const Eigen::Index expectedSize = dualArm ? 14 : 7;
+  if (lhs.size() != expectedSize || rhs.size() != expectedSize ||
+      !lhs.allFinite() || !rhs.allFinite()) {
+    return false;
+  }
+  const size_t armCount = dualArm ? 2U : 1U;
+  for (size_t arm = 0; arm < armCount; ++arm) {
+    const Eigen::Index offset = 7 * arm;
+    if (!lhs.segment<3>(offset).isApprox(rhs.segment<3>(offset), tolerance)) {
+      return false;
+    }
+    Eigen::Quaterniond lhsOrientation(lhs.segment<4>(offset + 3));
+    Eigen::Quaterniond rhsOrientation(rhs.segment<4>(offset + 3));
+    if (lhsOrientation.norm() <= 1e-9 || rhsOrientation.norm() <= 1e-9) {
+      return false;
+    }
+    lhsOrientation.normalize();
+    rhsOrientation.normalize();
+    if (std::min((lhsOrientation.coeffs() - rhsOrientation.coeffs()).norm(),
+                 (lhsOrientation.coeffs() + rhsOrientation.coeffs()).norm()) > tolerance) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -84,16 +114,51 @@ MobileManipulatorReferenceManager::MobileManipulatorReferenceManager(
       baseReferenceGenerator_(config_->basePlacement),
       readyPosturePlanner_(config_->readyPosture),
       phaseManager_(config_->phaseManager),
-      snapshotStore_(std::make_shared<ReferenceSnapshotStore>(ReferenceSnapshot{})) {
+      snapshotStore_(std::make_shared<ReferenceSnapshotStore>(ReferenceSnapshot{})),
+      selectedReadyPosture_(config_->readyPosture) {
   ReferenceSnapshot initial;
   initial.readyPosture = readyPosturePlanner_.plan();
   initial.weights = config_->approachWeights;
   snapshotStore_->publish(std::move(initial));
 }
 
+void MobileManipulatorReferenceManager::setTargetTrajectories(
+    const TargetTrajectories& targetTrajectories) {
+  ReferenceManager::setTargetTrajectories(targetTrajectories);
+  if (!targetTrajectories.empty()) {
+    std::lock_guard<std::mutex> lock(targetSubmissionMutex_);
+    latestTargetSubmission_ = TargetSubmission{
+        ++nextTargetSubmissionId_, targetTrajectories.stateTrajectory.back()};
+  }
+}
+
+void MobileManipulatorReferenceManager::setTargetTrajectories(
+    TargetTrajectories&& targetTrajectories) {
+  const std::optional<vector_t> terminalTarget = targetTrajectories.empty()
+      ? std::nullopt
+      : std::optional<vector_t>(targetTrajectories.stateTrajectory.back());
+  ReferenceManager::setTargetTrajectories(std::move(targetTrajectories));
+  if (terminalTarget.has_value()) {
+    std::lock_guard<std::mutex> lock(targetSubmissionMutex_);
+    latestTargetSubmission_ = TargetSubmission{
+        ++nextTargetSubmissionId_, *terminalTarget};
+  }
+}
+
 void MobileManipulatorReferenceManager::setBasePlacementOptimizer(
     std::shared_ptr<BasePlacementOptimizerInterface> optimizer) {
   optimizer_ = std::move(optimizer);
+}
+
+void MobileManipulatorReferenceManager::requestHold(
+    std::string reason, vector_t expectedTarget) {
+  if (reason.empty()) {
+    reason = "EXTERNAL_HOLD_REQUEST";
+  }
+  {
+    std::lock_guard<std::mutex> lock(holdMutex_);
+    holdRequest_ = HoldRequest{std::move(reason), std::move(expectedTarget)};
+  }
 }
 
 MobileManipulatorTarget MobileManipulatorReferenceManager::parseTaskTarget(
@@ -141,6 +206,43 @@ PhaseWeights MobileManipulatorReferenceManager::interpolatedWeights(const PhaseI
 void MobileManipulatorReferenceManager::modifyReferences(
     scalar_t initTime, scalar_t finalTime, const vector_t& initState,
     TargetTrajectories& targetTrajectories, ModeSchedule&) {
+  std::optional<HoldRequest> holdRequest;
+  {
+    std::lock_guard<std::mutex> lock(holdMutex_);
+    if (holdRequest_) {
+      holdRequest = std::move(holdRequest_);
+      holdRequest_.reset();
+    }
+  }
+  if (holdRequest) {
+    const bool targetWasReplaced = holdRequest->expectedTarget.size() != 0 &&
+        !targetTrajectories.empty() &&
+        !sameTaskTarget(targetTrajectories.stateTrajectory.back(),
+                        holdRequest->expectedTarget, config_->dualArmMode);
+    if (targetWasReplaced) {
+      holdRequest.reset();
+    }
+  }
+  if (holdRequest) {
+    {
+      std::lock_guard<std::mutex> lock(optimizerMutex_);
+      ++optimizerRequestId_;
+      optimizerResult_.reset();
+      optimizerRequestInFlight_ = false;
+      optimizerActiveRequestId_ = 0;
+    }
+    optimizerRequestStartTime_.reset();
+    optimizerRetryTime_.reset();
+    pendingOptimizerRequest_ = false;
+    pendingTargetTrajectories_.reset();
+    pendingReadyTarget_.reset();
+    config_->basePlacement.optimizerOverride->clear();
+    if (!targetTrajectories.empty()) {
+      rejectedTarget_ = targetTrajectories.stateTrajectory.back();
+    }
+    publishFailure(initTime, finalTime, initState, holdRequest->reason);
+    return;
+  }
   if (targetTrajectories.empty()) {
     return;
   }
@@ -152,9 +254,21 @@ void MobileManipulatorReferenceManager::modifyReferences(
       targetTrajectories, config_->dualArmMode,
       lastTerminalTarget_.has_value() ? &*lastTerminalTarget_ : nullptr);
 
-  const auto sameTarget = [](const vector_t& lhs, const vector_t& rhs) {
-    return lhs.size() == rhs.size() && lhs.isApprox(rhs, 1e-9);
+  const auto sameTarget = [this](const vector_t& lhs, const vector_t& rhs) {
+    return sameTaskTarget(lhs, rhs, config_->dualArmMode);
   };
+
+  bool newTargetSubmission = false;
+  {
+    std::lock_guard<std::mutex> lock(targetSubmissionMutex_);
+    if (latestTargetSubmission_.has_value() &&
+        latestTargetSubmission_->id != handledTargetSubmissionId_ &&
+        sameTarget(latestTargetSubmission_->terminalTarget,
+                   targetTrajectories.stateTrajectory.back())) {
+      handledTargetSubmissionId_ = latestTargetSubmission_->id;
+      newTargetSubmission = true;
+    }
+  }
 
   const vector_t measuredArm = config_->layout.getArmState(initState);
   vector_t measuredVelocity = vector_t::Zero(measuredArm.size());
@@ -165,41 +279,68 @@ void MobileManipulatorReferenceManager::modifyReferences(
   }
   previousArmTime_ = initTime;
   previousArmState_ = measuredArm;
+  bool retryRejectedTarget = false;
   if (armPlanner_ && rejectedTarget_ && sameTarget(*rejectedTarget_, targetTrajectories.stateTrajectory.back())) {
-    publishFailure(initTime, finalTime, initState, failureReason_);
-    return;
+    if (!newTargetSubmission) {
+      publishFailure(initTime, finalTime, initState, failureReason_);
+      return;
+    }
+    retryRejectedTarget = true;
+    rejectedTarget_.reset();
+    taskFailed_ = false;
+    failureReason_.clear();
   }
 
-  bool forceNewReference = false;
+  bool forceNewReference = retryRejectedTarget;
   bool fallback = false;
   std::string fallbackReason;
 
   if (config_->basePlacement.mode == BasePlacementMode::OPTIMIZER) {
     const vector_t incomingTerminalTarget = targetTrajectories.stateTrajectory.back();
-    const bool matchesApplied = lastTerminalTarget_.has_value() &&
+    const bool matchesApplied = !retryRejectedTarget && lastTerminalTarget_.has_value() &&
                                 sameTarget(*lastTerminalTarget_, incomingTerminalTarget);
     const bool matchesPending = pendingTargetTrajectories_.has_value() &&
         sameTarget(pendingTargetTrajectories_->stateTrajectory.back(), incomingTerminalTarget);
 
     // A target different from both the active and pending targets supersedes any old request.
+    // Requests are serialized so a replacement target cannot be rejected merely because
+    // the Action server is still finishing the superseded search.
     if ((!pendingTargetTrajectories_.has_value() && !matchesApplied) ||
         (pendingTargetTrajectories_.has_value() && !matchesApplied && !matchesPending)) {
-      MobileManipulatorTarget requestTarget =
-          parseTaskTarget(incomingTerminalTarget, config_->dualArmMode);
-      if (armPlanner_) {
-        requestTarget.armJointNames = config_->modelInfo.dofNames;
-        // Select the optimizer's IK branch from the measured arm state.  The
-        // ready posture is a later PREPARE waypoint and is not a valid seed
-        // when a target arrives during motion.
-        requestTarget.armSeed = measuredArm;
-      }
+      const bool supersedesPendingRequest = pendingTargetTrajectories_.has_value();
       optimizerArmGoal_.resize(0);
       pendingTargetTrajectories_ = targetTrajectories;
+      pendingOptimizerRequest_ = true;
+      optimizerRequestStartTime_ = initTime;
+      optimizerRetryTime_ = initTime;
+      if (supersedesPendingRequest) {
+        std::lock_guard<std::mutex> lock(optimizerMutex_);
+        ++optimizerRequestId_;
+        optimizerResult_.reset();
+      }
+    }
+
+    bool dispatchOptimizerRequest = false;
+    {
+      std::lock_guard<std::mutex> lock(optimizerMutex_);
+      dispatchOptimizerRequest = pendingOptimizerRequest_ && !optimizerRequestInFlight_ &&
+          (!optimizerRetryTime_.has_value() || initTime >= *optimizerRetryTime_);
+    }
+    if (dispatchOptimizerRequest) {
+      MobileManipulatorTarget requestTarget = parseTaskTarget(
+          pendingTargetTrajectories_->stateTrajectory.back(), config_->dualArmMode);
+      requestTarget.currentBasePose = config_->layout.getBasePose(initState);
+      if (armPlanner_) {
+        requestTarget.armJointNames = config_->modelInfo.dofNames;
+        requestTarget.armSeed = measuredArm;
+      }
       size_t requestId;
       {
         std::lock_guard<std::mutex> lock(optimizerMutex_);
         requestId = ++optimizerRequestId_;
         optimizerResult_.reset();
+        optimizerRequestInFlight_ = true;
+        optimizerActiveRequestId_ = requestId;
       }
 
       std::string rejectionReason;
@@ -207,6 +348,10 @@ void MobileManipulatorReferenceManager::modifyReferences(
           requestTarget,
           [this, requestId](OptimizedBasePlacement result) {
             std::lock_guard<std::mutex> lock(optimizerMutex_);
+            if (requestId == optimizerActiveRequestId_) {
+              optimizerRequestInFlight_ = false;
+              optimizerActiveRequestId_ = 0;
+            }
             if (requestId == optimizerRequestId_) {
               optimizerResult_ = std::move(result);
             }
@@ -214,15 +359,34 @@ void MobileManipulatorReferenceManager::modifyReferences(
           rejectionReason);
 
       if (accepted) {
+        pendingOptimizerRequest_ = false;
+        optimizerRetryTime_.reset();
         std::cerr << "[MobileManipulatorReferenceManager] event=optimizer_request"
                   << " request_id=" << requestId
                   << " ee_target=[" << requestTarget.leftEe.translation().transpose() << ']'
+                  << (requestTarget.dualArm ? " dual_arm=true" : " dual_arm=false")
                   << std::endl;
       } else {
-        fallback = true;
+        {
+          std::lock_guard<std::mutex> lock(optimizerMutex_);
+          if (requestId == optimizerActiveRequestId_) {
+            optimizerRequestInFlight_ = false;
+            optimizerActiveRequestId_ = 0;
+          }
+        }
+        optimizerRequestStartTime_.reset();
+        optimizerRetryTime_.reset();
+        pendingOptimizerRequest_ = false;
         fallbackReason = optimizer_ ? rejectionReason : "ACTION_CLIENT_NOT_CONFIGURED";
+        const vector_t rejectedTerminalTarget = pendingTargetTrajectories_->stateTrajectory.back();
         pendingTargetTrajectories_.reset();
         config_->basePlacement.optimizerOverride->clear();
+        if (config_->dualArmMode) {
+          rejectedTarget_ = rejectedTerminalTarget;
+          publishFailure(initTime, finalTime, initState, fallbackReason);
+          return;
+        }
+        fallback = true;
         forceNewReference = true;
         // A request rejection means the asynchronous service could not be
         // used (for example it is not configured or not ready). Preserve the
@@ -242,36 +406,73 @@ void MobileManipulatorReferenceManager::modifyReferences(
         }
       }
 
-      if (completed.has_value()) {
+      if (completed.has_value() && !completed->success &&
+          completed->errorReason == "GOAL_REJECTED") {
+        pendingOptimizerRequest_ = true;
+        optimizerRetryTime_ = initTime + kOptimizerRetryDelay;
+        std::cerr << "[MobileManipulatorReferenceManager] event=optimizer_retry"
+                  << " reason=GOAL_REJECTED"
+                  << " retry_time=" << *optimizerRetryTime_ << std::endl;
+      } else if (completed.has_value()) {
+        optimizerRequestStartTime_.reset();
+        optimizerRetryTime_.reset();
+        pendingOptimizerRequest_ = false;
         targetTrajectories = *pendingTargetTrajectories_;
         pendingTargetTrajectories_.reset();
         forceNewReference = true;
         if (completed->success && completed->basePose.allFinite()) {
           if (armPlanner_ && completed->armGoal.size()) {
             const auto& names = config_->modelInfo.dofNames;
-            if (completed->armJointNames.size() != names.size() || completed->armGoal.size() != names.size()) {
+            const auto mapNamedPosture = [&](const vector_t& values, vector_t& mapped) {
+              if (completed->armJointNames.size() != names.size() || values.size() != names.size()) {
+                return false;
+              }
+              mapped.resize(names.size());
+              for (size_t i = 0; i < names.size(); ++i) {
+                const auto it = std::find(completed->armJointNames.begin(),
+                                          completed->armJointNames.end(), names[i]);
+                if (it == completed->armJointNames.end() ||
+                    std::count(completed->armJointNames.begin(),
+                               completed->armJointNames.end(), names[i]) != 1) {
+                  return false;
+                }
+                mapped(i) = values(it - completed->armJointNames.begin());
+              }
+              return mapped.allFinite();
+            };
+            if (!mapNamedPosture(completed->armGoal, optimizerArmGoal_)) {
               rejectedTarget_ = targetTrajectories.stateTrajectory.back();
               publishFailure(initTime, finalTime, initState, "INVALID_IK_JOINT_NAMES");
               return;
             }
-            optimizerArmGoal_.resize(names.size());
-            for (size_t i=0; i<names.size(); ++i) {
-              auto it=std::find(completed->armJointNames.begin(),completed->armJointNames.end(),names[i]);
-              if(it==completed->armJointNames.end() || std::count(completed->armJointNames.begin(),completed->armJointNames.end(),names[i])!=1) {
+            if (config_->dualArmMode) {
+              if (!mapNamedPosture(completed->preparationPosture, selectedReadyPosture_)) {
                 rejectedTarget_ = targetTrajectories.stateTrajectory.back();
-                publishFailure(initTime, finalTime, initState, "INVALID_IK_JOINT_NAMES");
+                publishFailure(initTime, finalTime, initState,
+                               "INVALID_PREPARATION_POSTURE");
                 return;
               }
-              optimizerArmGoal_(i)=completed->armGoal(it-completed->armJointNames.begin());
+            } else {
+              selectedReadyPosture_ = config_->readyPosture;
             }
+          } else if (config_->dualArmMode) {
+            rejectedTarget_ = targetTrajectories.stateTrajectory.back();
+            publishFailure(initTime, finalTime, initState, "MISSING_DUAL_ARM_IK_RESULT");
+            return;
           }
           config_->basePlacement.optimizerOverride->set(completed->basePose);
           std::cerr << "[MobileManipulatorReferenceManager] event=optimizer_result"
                     << " success=true base_pose=[" << completed->basePose.transpose() << ']'
-                    << " manipulability=" << completed->manipulability
-                    << " radial_distance=" << completed->radialDistance
-                    << " composite_score=" << completed->compositeScore
-                    << " fallback=false" << std::endl;
+                    << " radial_distance=" << completed->radialDistance;
+          if (config_->dualArmMode) {
+            std::cerr << " quality=" << completed->quality
+                      << " estimated_motion_time=" << completed->estimatedMotionTime
+                      << " torso_hypothesis=" << completed->torsoHypothesis;
+          } else {
+            std::cerr << " manipulability=" << completed->manipulability
+                      << " composite_score=" << completed->compositeScore;
+          }
+          std::cerr << " fallback=false" << std::endl;
         } else {
           fallback = true;
           fallbackReason = completed->errorReason.empty() ?
@@ -283,11 +484,36 @@ void MobileManipulatorReferenceManager::modifyReferences(
             return;
           }
         }
-      } else if (lastAppliedTargetTrajectories_.has_value()) {
+      }
+
+      if (pendingTargetTrajectories_.has_value() &&
+          optimizerRequestStartTime_.has_value() &&
+          (initTime < *optimizerRequestStartTime_ ||
+           initTime - *optimizerRequestStartTime_ >
+               config_->basePlacement.optimizerResultTimeout)) {
+        {
+          std::lock_guard<std::mutex> lock(optimizerMutex_);
+          ++optimizerRequestId_;
+          optimizerResult_.reset();
+          optimizerRequestInFlight_ = false;
+          optimizerActiveRequestId_ = 0;
+        }
+        targetTrajectories = *pendingTargetTrajectories_;
+        rejectedTarget_ = targetTrajectories.stateTrajectory.back();
+        pendingTargetTrajectories_.reset();
+        pendingReadyTarget_.reset();
+        optimizerRequestStartTime_.reset();
+        optimizerRetryTime_.reset();
+        pendingOptimizerRequest_ = false;
+        config_->basePlacement.optimizerOverride->clear();
+        publishFailure(initTime, finalTime, initState, "OPTIMIZER_RESULT_TIMEOUT");
+        return;
+      } else if (pendingTargetTrajectories_.has_value() &&
+                 lastAppliedTargetTrajectories_.has_value()) {
         // Do not expose the new EE target to OCS2 until its base reference is ready.
         targetTrajectories = *lastAppliedTargetTrajectories_;
         return;
-      } else {
+      } else if (pendingTargetTrajectories_.has_value()) {
         // There is no older reference during startup. Do not expose the new task
         // to the controller with a provisional fixed-offset placement: that would
         // start APPROACH and then cause a discontinuous reference/phase reset when
@@ -359,7 +585,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
   const vector_t terminalTarget = targetTrajectories.stateTrajectory.back();
   const bool newTask = forceNewReference || !lastTerminalTarget_.has_value() ||
                        !sameTarget(*lastTerminalTarget_, terminalTarget);
-  const MobileManipulatorTarget taskTarget = parseTaskTarget(terminalTarget, config_->dualArmMode);
+  MobileManipulatorTarget taskTarget = parseTaskTarget(terminalTarget, config_->dualArmMode);
 
   if (fallback) {
     std::cerr << "[MobileManipulatorReferenceManager] event=optimizer_fallback"
@@ -368,6 +594,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
   }
 
   const Eigen::Vector3d currentBasePose = config_->layout.getBasePose(initState);
+  taskTarget.currentBasePose = currentBasePose;
   if (newTask || !baseReference_.has_value()) {
     // Freeze the current-pose-aware approach waypoint together with the newly
     // accepted manipulation pose. It must not move on later solver cycles.
@@ -383,13 +610,17 @@ void MobileManipulatorReferenceManager::modifyReferences(
       armReferenceTime_=initTime;
       armExecutedTime_=initTime;
       armReferenceUpdateTime_=initTime;
-      armGoal_=armPlanner_->solveGoal(baseReference_->manipulationPose(),taskTarget.leftEe,
-                                     config_->readyPosture,optimizerArmGoal_);
+      armGoal_ = config_->dualArmMode
+          ? armPlanner_->solveDualArmGoal(baseReference_->manipulationPose(),
+                                          taskTarget.leftEe, taskTarget.rightEe,
+                                          selectedReadyPosture_, optimizerArmGoal_)
+          : armPlanner_->solveGoal(baseReference_->manipulationPose(), taskTarget.leftEe,
+                                   config_->readyPosture, optimizerArmGoal_);
       if(armGoal_.size()==0) {
         rejectedTarget_=terminalTarget;
         publishFailure(initTime,finalTime,initState,"NO_CONTINUOUS_ARM_IK");return;
       }
-      armTrajectory_=armPlanner_->plan(initTime,initState,measuredVelocity,config_->readyPosture,
+      armTrajectory_=armPlanner_->plan(initTime,initState,measuredVelocity,selectedReadyPosture_,
                                       currentBasePose,false);
       if(!armTrajectory_) {
         rejectedTarget_=terminalTarget;
@@ -403,7 +634,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
 
   const bool armReady = !armPlanner_ || (armTrajectory_ &&
       armReferenceTime_ >= armTrajectory_->startTime+armTrajectory_->duration &&
-      (measuredArm-config_->readyPosture).cwiseAbs().maxCoeff() < config_->armMotion.preparePositionTolerance &&
+      (measuredArm-selectedReadyPosture_).cwiseAbs().maxCoeff() < config_->armMotion.preparePositionTolerance &&
       measuredVelocity.cwiseAbs().maxCoeff() < config_->armMotion.prepareVelocityTolerance);
   const Phase previousPhase=phaseManager_.info().phase;
   const PhaseInfo phaseInfo = phaseManager_.update(
@@ -451,8 +682,17 @@ void MobileManipulatorReferenceManager::modifyReferences(
     armReferenceUpdateTime_ = initTime;
     const scalar_t endTime = armTrajectory_->startTime + armTrajectory_->duration;
     if (phaseInfo.phase == Phase::MANIPULATE) {
-      armExecutedTime_ = armTrajectory_->projectTime(measuredArm, armExecutedTime_,
-          std::min(endTime, armReferenceTime_ + config_->armMotion.referenceLeadMax));
+      const bool measuredAtGoal =
+          (measuredArm - armTrajectory_->goal).cwiseAbs().maxCoeff() <
+              config_->armMotion.preparePositionTolerance &&
+          measuredVelocity.cwiseAbs().maxCoeff() <
+              config_->armMotion.prepareVelocityTolerance;
+      armExecutedTime_ = measuredAtGoal
+          ? endTime
+          : armTrajectory_->projectTime(
+                measuredArm, armExecutedTime_,
+                std::min(endTime,
+                         armReferenceTime_ + config_->armMotion.referenceLeadMax));
     }
     if (referenceDt > 0.0) {
       const scalar_t proposed = armReferenceTime_ + (armPaused ? 0.0 : armExecutionRatio * referenceDt);
@@ -469,10 +709,11 @@ void MobileManipulatorReferenceManager::modifyReferences(
     // Preserve the selected path across holds; replanning resets its progress.
     if(armPauseDuration_>config_->armMotion.timeout ||
        initTime-armTrajectory_->startTime>armTrajectory_->duration+config_->armMotion.timeout) {
-      // A completed, settled task may hold indefinitely.
-      const bool settled=phaseInfo.phase==Phase::MANIPULATE &&
-          (measuredArm-armGoal_).cwiseAbs().maxCoeff()<config_->armMotion.preparePositionTolerance;
-      if(!settled) {
+      const bool trajectorySettled = armReferenceTime_ >= endTime - 1e-9 &&
+          (measuredArm-armTrajectory_->goal).cwiseAbs().maxCoeff() <
+              config_->armMotion.preparePositionTolerance &&
+          measuredVelocity.cwiseAbs().maxCoeff() < config_->armMotion.prepareVelocityTolerance;
+      if(!trajectorySettled) {
         rejectedTarget_=terminalTarget;
         publishFailure(initTime,finalTime,initState,"ARM_TRACKING_TIMEOUT");return;
       }
@@ -487,7 +728,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
   const scalar_t manipulationYawError =
       std::abs(wrappedYawError(currentBasePose.z(), manipulationPose.z()));
   const scalar_t readyPostureError =
-      (config_->layout.getArmState(initState) - readyPosturePlanner_.plan()).norm();
+      (config_->layout.getArmState(initState) - selectedReadyPosture_).norm();
   const bool horizonScheduling =
       config_->phaseManager.predictionHorizonScheduling;
   BaseReferenceSchedule baseSchedule;
@@ -537,9 +778,31 @@ void MobileManipulatorReferenceManager::modifyReferences(
         phaseInfo.phase, config_->basePlacement.lineOfSightYaw,
         currentBasePose, approachPose, manipulationPose, activeBaseReference.z(),
         config_->phaseManager.manipulationDistance,
-        config_->basePlacement.yawAlignmentDistance);
+        config_->basePlacement.yawAlignmentDistance,
+        config_->basePlacement.allowReverseApproach);
     activeBaseReference.z() = yawReference.activeYaw;
     baseSchedule.frozenReference = activeBaseReference;
+  }
+  scalar_t translationRelease = 1.0;
+  if (!config_->basePlacement.allowReverseApproach && phaseInfo.phase != Phase::MANIPULATE) {
+    const scalar_t yawError =
+        std::abs(wrappedYawError(currentBasePose.z(), activeBaseReference.z()));
+    scalar_t releaseProgress = std::clamp(
+        (config_->basePlacement.approachYawTolerance - yawError) /
+            config_->basePlacement.approachYawReleaseBand,
+        scalar_t{0.0}, scalar_t{1.0});
+    if (releaseProgress <= 1e-12) {
+      releaseProgress = 0.0;
+    } else if (releaseProgress >= 1.0 - 1e-12) {
+      releaseProgress = 1.0;
+    }
+    translationRelease = releaseProgress * releaseProgress * (3.0 - 2.0 * releaseProgress);
+    activeBaseReference.head<2>() = currentBasePose.head<2>() +
+        translationRelease * (activeBaseReference.head<2>() - currentBasePose.head<2>());
+  }
+  if (translationRelease < 1.0) {
+    baseSchedule.frozenReference = activeBaseReference;
+    baseSchedule.predictionHorizonScheduling = false;
   }
   const scalar_t yawBlendRaw = yawReference.blend;
   const scalar_t yawBlend = yawBlendRaw;
@@ -612,6 +875,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
               << " manipulation_yaw_error=" << manipulationYawError
               << " active_base_position_error=" << activeBasePositionError
               << " active_base_yaw_error=" << activeBaseYawError
+              << " translation_release=" << translationRelease
               << " los_yaw=" << yawReference.losYaw
               << " manipulation_yaw=" << yawReference.manipulationYaw
               << " yaw_blend_raw=" << yawBlendRaw
@@ -685,7 +949,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
   snapshot.generation = ++generation_;
   snapshot.baseReference = activeBaseReference;
   snapshot.baseHoldPose = manipulationPose;
-  snapshot.readyPosture = readyPosturePlanner_.plan();
+  snapshot.readyPosture = selectedReadyPosture_;
   snapshot.armTrajectory = armTrajectory_;
   snapshot.armReferenceTime = armReferenceTime_;
   snapshot.armExecutedTime = armExecutedTime_;

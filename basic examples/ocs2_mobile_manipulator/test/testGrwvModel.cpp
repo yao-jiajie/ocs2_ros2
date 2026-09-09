@@ -31,6 +31,11 @@ TEST(GrwvModel, configurationAndInitialState) {
   EXPECT_EQ(modelInfo.eeFrame, "left_end_effector_link");
   EXPECT_EQ(modelInfo.eeFrame1, "right_end_effector_link");
   EXPECT_TRUE(interface.isDualArm());
+  EXPECT_TRUE(interface.getRobotTaskConfig().phaseManagementActive());
+  EXPECT_EQ(interface.getRobotTaskConfig().basePlacement.mode,
+            BasePlacementMode::OPTIMIZER);
+  EXPECT_TRUE(interface.getRobotTaskConfig().armMotion.activate);
+  EXPECT_EQ(interface.getRobotTaskConfig().readyPosture.size(), 21);
 
   const std::vector<std::string> expectedDofNames{
       "lift_lower_joint", "lift_upper_joint", "waist_pitch_joint", "waist_roll_joint", "waist_yaw_joint",

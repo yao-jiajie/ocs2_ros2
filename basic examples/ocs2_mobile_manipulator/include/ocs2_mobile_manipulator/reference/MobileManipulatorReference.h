@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 #include <Eigen/Geometry>
 
@@ -26,9 +27,19 @@ inline const char* toString(Phase phase) {
 struct MobileManipulatorTarget {
   Eigen::Isometry3d leftEe = Eigen::Isometry3d::Identity();
   Eigen::Isometry3d rightEe = Eigen::Isometry3d::Identity();
+  Eigen::Vector3d currentBasePose = Eigen::Vector3d::Zero();
   bool dualArm = false;
   std::vector<std::string> armJointNames;
   vector_t armSeed;
+
+  // Index 0 is eeFrame (the single tool or left hand); index 1 is eeFrame1.
+  size_t endEffectorCount() const { return dualArm ? 2U : 1U; }
+  const Eigen::Isometry3d& endEffectorTarget(size_t index) const {
+    if (index >= endEffectorCount()) {
+      throw std::out_of_range("End-effector index does not belong to this task.");
+    }
+    return index == 0 ? leftEe : rightEe;
+  }
 };
 
 struct BasePlacementResult {
@@ -137,8 +148,15 @@ struct ReferenceSnapshot {
     return armTrajectory ? armTrajectory->position(armTimeAt(time)) : readyPosture;
   }
   Eigen::Isometry3d endEffectorReferenceAt(scalar_t time) const {
-    return armTrajectory && !armTrajectory->eeSamples.empty()
-        ? armTrajectory->endEffector(armTimeAt(time)) : taskTarget.leftEe;
+    return endEffectorReferenceAt(time, 0);
+  }
+  Eigen::Isometry3d endEffectorReferenceAt(scalar_t time, size_t index) const {
+    const auto& target = taskTarget.endEffectorTarget(index);
+    if (!armTrajectory || armTrajectory->endEffectorReferences.empty()) return target;
+    if (armTrajectory->endEffectorReferences.size() != taskTarget.endEffectorCount()) {
+      throw std::logic_error("Trajectory and task end-effector counts do not match.");
+    }
+    return armTrajectory->endEffector(armTimeAt(time), index);
   }
 
   Eigen::Vector3d baseReferenceAt(scalar_t queryTime) const {

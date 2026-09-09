@@ -3,11 +3,14 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
+#include <boost/property_tree/info_parser.hpp>
 
 #include "ocs2_mobile_manipulator/package_path.h"
 #include "ocs2_mobile_manipulator/reference/SimulationTarget.h"
@@ -46,6 +49,23 @@ class TemporaryPlacementModeTask {
   }
 
   ~TemporaryPlacementModeTask() { std::remove(path_.c_str()); }
+  const std::string& path() const { return path_; }
+
+ private:
+  std::string path_;
+};
+
+class TemporaryDualArmTask {
+ public:
+  explicit TemporaryDualArmTask(const std::function<void(boost::property_tree::ptree&)>& edit)
+      : path_("/tmp/ocs2_dual_simulation_target_" + std::to_string(::getpid()) + ".info") {
+    boost::property_tree::ptree settings;
+    boost::property_tree::read_info(getPath() + "/config/grwv1_0_0/task.info", settings);
+    edit(settings);
+    boost::property_tree::write_info(path_, settings);
+  }
+
+  ~TemporaryDualArmTask() { std::remove(path_.c_str()); }
   const std::string& path() const { return path_; }
 
  private:
@@ -94,6 +114,54 @@ TEST(SimulationTarget, MarkerPoseAndSubmittedTargetVectorUseIdenticalPose) {
   EXPECT_NEAR(std::abs(submittedOrientation.dot(markerTarget->orientation)), 1.0, 1e-12);
   EXPECT_NEAR(markerTarget->orientation.norm(), 1.0, 1e-12);
   EXPECT_GE(markerTarget->orientation.w(), 0.0);
+}
+
+TEST(SimulationTarget, DualMarkerAndDummyLoadIdenticalWorldTargets) {
+  const auto path = getPath() + "/config/grwv1_0_0/task.info";
+  const auto marker = loadDualArmSimulationTargets(path);
+  const auto dummy = loadDualArmSimulationTargets(path);
+  ASSERT_TRUE(marker);
+  ASSERT_TRUE(dummy);
+  for (size_t hand = 0; hand < 2; ++hand) {
+    EXPECT_EQ(marker->at(hand).frameId, "world");
+    EXPECT_TRUE(marker->at(hand).position.isApprox(dummy->at(hand).position, 1e-12));
+    EXPECT_TRUE(marker->at(hand).orientation.coeffs().isApprox(dummy->at(hand).orientation.coeffs(), 1e-12));
+    EXPECT_NEAR(marker->at(hand).orientation.norm(), 1.0, 1e-12);
+    EXPECT_GE(marker->at(hand).orientation.w(), 0.0);
+  }
+  EXPECT_GT((marker->at(0).position - marker->at(1).position).norm(), 0.9);
+  EXPECT_FALSE(loadSimulationTarget(path));
+}
+
+TEST(SimulationTarget, DualTargetsDoNotChangeLegacyRobotInitialization) {
+  EXPECT_FALSE(loadDualArmSimulationTargets(getPath() + "/config/ridgeback_ur5/task.info"));
+  EXPECT_FALSE(loadDualArmSimulationTargets(getPath() + "/config/pr2/task.info"));
+}
+
+TEST(SimulationTarget, InvalidDualConfigurationFailsInsteadOfUsingLegacyTargets) {
+  const std::vector<std::function<void(boost::property_tree::ptree&)>> edits{
+      [](auto& settings) { settings.get_child("simulation").erase("dualArmTargets"); },
+      [](auto& settings) { settings.get_child("simulation.dualArmTargets").erase("right"); },
+      [](auto& settings) { settings.put("simulation.dualArmTargets.frameId", "base_link"); },
+      [](auto& settings) { settings.put("simulation.dualArmTargets.left.orientation.w", 0.0); },
+      [](auto& settings) { settings.put("simulation.dualArmTargets.right.position.x", "nan"); }};
+  for (const auto& edit : edits) {
+    const TemporaryDualArmTask task(edit);
+    EXPECT_THROW(loadDualArmSimulationTargets(task.path()), std::invalid_argument);
+  }
+}
+
+TEST(SimulationTarget, DualQuaternionSignIsCanonicalized) {
+  const auto original = loadDualArmSimulationTargets(getPath() + "/config/grwv1_0_0/task.info");
+  ASSERT_TRUE(original);
+  const TemporaryDualArmTask task([](auto& settings) {
+    for (auto& coefficient : settings.get_child("simulation.dualArmTargets.left.orientation")) {
+      coefficient.second.put_value(-coefficient.second.template get_value<double>());
+    }
+  });
+  const auto modified = loadDualArmSimulationTargets(task.path());
+  ASSERT_TRUE(modified);
+  EXPECT_TRUE(original->at(0).orientation.coeffs().isApprox(modified->at(0).orientation.coeffs(), 1e-12));
 }
 
 }  // namespace

@@ -13,9 +13,13 @@ struct OptimizedBasePlacement {
   scalar_t manipulability = 0.0;
   scalar_t radialDistance = 0.0;
   scalar_t compositeScore = 0.0;
+  scalar_t quality = 0.0;
+  scalar_t estimatedMotionTime = 0.0;
   std::string errorReason;
   std::vector<std::string> armJointNames;
   vector_t armGoal;
+  vector_t preparationPosture;
+  std::string torsoHypothesis;
 };
 
 /** ROS-independent, non-blocking boundary used by the reference manager. */

@@ -45,6 +45,10 @@ struct BasePlacementSettings {
   bool activate = false;
   BasePlacementMode mode = BasePlacementMode::FIXED_OFFSET;
   bool lineOfSightYaw = false;
+  bool allowReverseApproach = true;
+  scalar_t approachYawTolerance = 0.10;
+  scalar_t approachYawReleaseBand = 0.10;
+  scalar_t optimizerResultTimeout = 5.0;
   scalar_t approachDistance = 0.5;
   scalar_t yawAlignmentDistance = 0.15;
   Eigen::Isometry3d baseToEeNominal = Eigen::Isometry3d::Identity();
@@ -89,6 +93,11 @@ struct PhaseManagerSettings {
   scalar_t manipulationYaw = 0.17453292519943295;
 };
 
+struct BaseMotionSettings {
+  scalar_t linearAcceleration = 0.5;
+  scalar_t angularAcceleration = 1.0;
+};
+
 struct ArmMotionSettings {
   bool activate = false;
   scalar_t referenceVelocity = 1.0;
@@ -109,6 +118,7 @@ struct RobotTaskConfig {
   bool dualArmMode = false;
   BasePlacementSettings basePlacement;
   PhaseManagerSettings phaseManager;
+  BaseMotionSettings baseMotion;
   ArmMotionSettings armMotion;
   vector_t readyPosture;
   matrix_t baseTrackingQ;

@@ -272,6 +272,15 @@ phaseManager
   manipulationYaw       0.30
 }
 
+baseMotion
+{
+  ; 400 Hz 下让底盘加速度过滤基本不产生作用
+  ; v: 速度范围约 [-0.5, 0.5]，全范围跳变需要约 400 m/s²
+  ; omega: 速度范围约 [-1, 1]，全范围跳变需要约 800 rad/s²
+  linearAcceleration 40.0
+  angularAcceleration 80.0
+}
+
 readyPosture
 {
   q

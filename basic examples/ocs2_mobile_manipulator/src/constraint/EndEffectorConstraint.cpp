@@ -83,8 +83,9 @@ namespace ocs2::mobile_manipulator
 
         if (dualArmMode_) {
             // Dual-arm mode: calculate constraints for left and right arms
-            const auto leftArmPose = interpolateLeftArmPose(time);
-            const auto rightArmPose = interpolateRightArmPose(time);
+            const auto poses = interpolateDualArmPose(time);
+            const auto& leftArmPose = poses[0];
+            const auto& rightArmPose = poses[1];
             
             const auto positions = endEffectorKinematicsPtr_->getPosition(state);
             const auto orientationErrors = endEffectorKinematicsPtr_->getOrientationError(state, 
@@ -123,8 +124,9 @@ namespace ocs2::mobile_manipulator
 
         if (dualArmMode_) {
             // Dual-arm mode: calculate linear approximation for left and right arms
-            const auto leftArmPose = interpolateLeftArmPose(time);
-            const auto rightArmPose = interpolateRightArmPose(time);
+            const auto poses = interpolateDualArmPose(time);
+            const auto& leftArmPose = poses[0];
+            const auto& rightArmPose = poses[1];
             
             const auto positions = endEffectorKinematicsPtr_->getPositionLinearApproximation(state);
             const auto orientationErrors = endEffectorKinematicsPtr_->getOrientationErrorLinearApproximation(state, 
@@ -207,16 +209,29 @@ namespace ocs2::mobile_manipulator
         return {position, orientation};
     }
 
+    auto EndEffectorConstraint::interpolateDualArmPose(scalar_t time) const
+        -> std::array<std::pair<vector_t, quaternion_t>, 2>
+    {
+        if (!snapshotStore_) return {interpolateLeftArmPose(time), interpolateRightArmPose(time)};
+
+        // Both hands must observe the same published trajectory and clock.
+        const auto snapshot = snapshotStore_->get();
+        std::array<std::pair<vector_t, quaternion_t>, 2> poses;
+        for (size_t i = 0; i < poses.size(); ++i) {
+            if (snapshot->armTrajectory && !snapshot->armTrajectory->endEffectorReferences.empty() &&
+                snapshot->armTrajectory->endEffectorReferences.frame(i) != endEffectorKinematicsPtr_->getIds()[i]) {
+                throw std::logic_error("Trajectory and kinematics end-effector frames do not match.");
+            }
+            const auto reference = snapshot->endEffectorReferenceAt(time, i);
+            quaternion_t orientation(reference.linear());
+            orientation.normalize();
+            poses[i] = {reference.translation(), std::move(orientation)};
+        }
+        return poses;
+    }
+
     auto EndEffectorConstraint::interpolateLeftArmPose(scalar_t time) const -> std::pair<vector_t, quaternion_t>
     {
-        if (snapshotStore_) {
-            const auto snapshot = snapshotStore_->get();
-            vector_t position = snapshot->taskTarget.leftEe.translation();
-            quaternion_t orientation(snapshot->taskTarget.leftEe.linear());
-            orientation.normalize();
-            return {std::move(position), std::move(orientation)};
-        }
-
         const auto& targetTrajectories = referenceManagerPtr_->getTargetTrajectories();
         const auto& timeTrajectory = targetTrajectories.timeTrajectory;
         const auto& stateTrajectory = targetTrajectories.stateTrajectory;
@@ -234,7 +249,7 @@ namespace ocs2::mobile_manipulator
             const auto& lhs = stateTrajectory[index];
             const auto& rhs = stateTrajectory[index + 1];
             
-            // Dual-arm mode: left arm in first 7 dimensions [left_x, left_y, left_z, left_qw, left_qx, left_qy, left_qz]
+            // Left arm occupies the first 7 dimensions: position, quaternion xyzw.
             const quaternion_t q_lhs(lhs.segment<4>(3));
             const quaternion_t q_rhs(rhs.segment<4>(3));
 
@@ -253,14 +268,6 @@ namespace ocs2::mobile_manipulator
 
     auto EndEffectorConstraint::interpolateRightArmPose(scalar_t time) const -> std::pair<vector_t, quaternion_t>
     {
-        if (snapshotStore_) {
-            const auto snapshot = snapshotStore_->get();
-            vector_t position = snapshot->taskTarget.rightEe.translation();
-            quaternion_t orientation(snapshot->taskTarget.rightEe.linear());
-            orientation.normalize();
-            return {std::move(position), std::move(orientation)};
-        }
-
         const auto& targetTrajectories = referenceManagerPtr_->getTargetTrajectories();
         const auto& timeTrajectory = targetTrajectories.timeTrajectory;
         const auto& stateTrajectory = targetTrajectories.stateTrajectory;
@@ -278,7 +285,7 @@ namespace ocs2::mobile_manipulator
             const auto& lhs = stateTrajectory[index];
             const auto& rhs = stateTrajectory[index + 1];
             
-            // Dual-arm mode: right arm in last 7 dimensions [right_x, right_y, right_z, right_qw, right_qx, right_qy, right_qz]
+            // Right arm occupies the last 7 dimensions: position, quaternion xyzw.
             const quaternion_t q_lhs(lhs.segment<4>(10));
             const quaternion_t q_rhs(rhs.segment<4>(10));
 
