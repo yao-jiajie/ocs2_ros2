@@ -55,6 +55,7 @@ struct PhaseInfo {
   scalar_t alongTrackProgress = 0.0;
   bool yawTransitionStarted = false;
   std::optional<scalar_t> yawTransitionStartTime;
+  std::optional<scalar_t> yawTransitionStartYaw;
   scalar_t phaseEntryTime = 0.0;
   std::optional<scalar_t> prepareMotionStartTime;
   Eigen::Vector3d baseHoldPose = Eigen::Vector3d::Zero();

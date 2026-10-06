@@ -27,6 +27,7 @@ void PhaseManager::transitionTo(Phase next, scalar_t time, const Eigen::Vector3d
     info_.alongTrackProgress = 0.0;
     info_.yawTransitionStarted = false;
     info_.yawTransitionStartTime.reset();
+    info_.yawTransitionStartYaw.reset();
     prepareMotionStartTime_ = time;
     lastPrepareReferenceTime_ = time;
     info_.prepareMotionStartTime = time;
@@ -102,6 +103,7 @@ void PhaseManager::updatePrepareReferenceState(
       manipulationPositionError <= settings_.yawTransitionStartDistance) {
     info_.yawTransitionStarted = true;
     info_.yawTransitionStartTime = time;
+    info_.yawTransitionStartYaw = currentBasePose.z();
   }
 }
 

@@ -275,7 +275,7 @@ phaseManager
   progressEpsilon 0.05
   yawTransitionStartDistance 0.15
   yawTransitionTime 0.60
-  manipulationDistance 0.03
+  manipulationDistance 0.04
   manipulationYaw 0.05
 }
 
@@ -319,8 +319,8 @@ baseTrackingCost
 {
   Q
   {
-    (0,0) 20.0
-    (1,1) 20.0
+    (0,0) 30.0
+    (1,1) 30.0
     (2,2) 10.0
   }
 }
@@ -389,7 +389,7 @@ armMotion
   executionRatioMin 0.10
   trackingErrorSoft 0.10
   trackingErrorHard 0.35
-  referenceLeadMax 0.25
+  referenceLeadMax 1.00
   timeout 30.0
 }
 

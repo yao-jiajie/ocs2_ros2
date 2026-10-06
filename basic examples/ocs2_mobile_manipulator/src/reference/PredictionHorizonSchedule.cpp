@@ -65,10 +65,10 @@ Eigen::Vector3d BaseReferenceSchedule::evaluate(scalar_t queryTime) const {
   const scalar_t sigma = std::clamp(referenceProgress, scalar_t{0.0}, scalar_t{1.0});
   reference.head<2>() = (1.0 - sigma) * prepareStartPose.head<2>() +
                         sigma * manipulationPose.head<2>();
-  // Translation and yaw are deliberately decoupled for the nonholonomic
-  // Ridgeback base.  The selected approach yaw is held until the latched
-  // final-yaw transition starts.
-  reference.z() = prepareStartPose.z();
+  // Keep one state-aware yaw sample immutable over this solver generation.
+  // The manager refreshes prepareLosYaw from the measured pose before the
+  // final-yaw transition is latched.
+  reference.z() = lineOfSightYaw ? prepareLosYaw : prepareStartPose.z();
   return reference;
 }
 

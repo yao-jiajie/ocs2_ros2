@@ -211,10 +211,10 @@ basePlacement
   ; Set mode to optimizer only when asynchronous base-placement selection is wanted.
   mode optimizer
   ；fixed_offset
-  ; Face the active waypoint until the final position tolerance is reached.
-  lineOfSightYaw false
+  ; Face the active waypoint until the final-yaw transition is latched.
+  lineOfSightYaw true
   approachDistance 0.5
-  ; Begin a continuous LOS-to-final-yaw handover before the 10 cm phase threshold.
+  ; Retained for non-staged LOS blending and configuration validation.
   yawAlignmentDistance 0.20
   eeOffset
   {
@@ -264,12 +264,14 @@ phaseManager
   prepareReferenceSpeed      0.30 ; [m/s]
   ; Legacy compatibility only; yaw starts at completed reference + actual distance.
   progressEpsilon            0.05
-  yawTransitionStartDistance 0.15
+  ; Keep LOS steering active until the base is inside the position gate, then
+  ; latch the final yaw. This prevents lateral residuals at cardinal headings.
+  yawTransitionStartDistance 0.02
   yawTransitionTime          0.60
   ; These are phase-entry gates, not final task tolerances. Keep them reachable
   ; under the sampled dummy loop so PREPARE cannot deadlock on small residuals.
-  manipulationDistance  0.10
-  manipulationYaw       0.30
+  manipulationDistance  0.02
+  manipulationYaw       0.05
 }
 
 baseMotion
@@ -486,6 +488,9 @@ armMotion
   executionRatioMin 0.35
   trackingErrorSoft 0.20
   trackingErrorHard 0.60
-  referenceLeadMax 0.25 ; [s of offline trajectory] relative to measured progress
+  ; A 0.25 s lead is too short for the flat beginning of a long quintic: the
+  ; resulting milliradian reference can balance against the input cost and
+  ; leave measured progress permanently pinned at the start of the path.
+  referenceLeadMax 1.0 ; [s of offline trajectory] relative to measured progress
   timeout 30.0
 }

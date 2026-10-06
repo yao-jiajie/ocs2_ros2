@@ -221,6 +221,16 @@ TEST(PredictionHorizonSchedule, prepareYawRemainsApproachYawUntilLatched) {
   EXPECT_NEAR(schedule.evaluate(21.0).z(), M_PI_2, 1e-12);
 }
 
+TEST(PredictionHorizonSchedule, prepareUsesCapturedLineOfSightYawUntilLatched) {
+  BaseReferenceSchedule schedule = makePrepareBaseSchedule();
+  schedule.lineOfSightYaw = true;
+  schedule.prepareLosYaw = -0.73;
+
+  for (const scalar_t time : {10.0, 10.5, 12.0}) {
+    EXPECT_DOUBLE_EQ(schedule.evaluate(time).z(), -0.73);
+  }
+}
+
 TEST(PredictionHorizonSchedule, prepareWeightsRemainStateGatedAfterBaseMotionEnds) {
   const TaskWeightSchedule schedule = makePrepareWeightSchedule();
   expectWeightsNear(schedule.evaluate(10.0), prepareWeights());

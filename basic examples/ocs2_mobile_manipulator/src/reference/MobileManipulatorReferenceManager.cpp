@@ -745,6 +745,19 @@ void MobileManipulatorReferenceManager::modifyReferences(
   baseSchedule.prepareTransitionTime = config_->phaseManager.prepareTransitionTime;
   baseSchedule.lineOfSightYaw = config_->basePlacement.lineOfSightYaw;
   baseSchedule.prepareLosYaw = approachPose.z();
+  if (phaseInfo.yawTransitionStartYaw.has_value()) {
+    baseSchedule.prepareStartPose.z() = *phaseInfo.yawTransitionStartYaw;
+  } else if (phaseInfo.phase == Phase::PREPARE && baseSchedule.lineOfSightYaw) {
+    // Refresh the heading from the measured pose on every solver generation.
+    // The resulting scalar is then immutable over that prediction horizon.
+    const auto prepareYaw = computeYawReference(
+        Phase::APPROACH, true, currentBasePose, manipulationPose,
+        manipulationPose, approachPose.z(),
+        config_->phaseManager.manipulationDistance,
+        config_->basePlacement.yawAlignmentDistance,
+        config_->basePlacement.allowReverseApproach);
+    baseSchedule.prepareLosYaw = prepareYaw.activeYaw;
+  }
   baseSchedule.manipulationDistance = config_->phaseManager.manipulationDistance;
   baseSchedule.yawAlignmentDistance = config_->basePlacement.yawAlignmentDistance;
 
@@ -759,7 +772,7 @@ void MobileManipulatorReferenceManager::modifyReferences(
     baseSchedule.frozenReference = activeBaseReference;
     baseSchedule.predictionHorizonScheduling = horizonScheduling;
 
-    yawReference.losYaw = approachPose.z();
+    yawReference.losYaw = baseSchedule.prepareLosYaw;
     yawReference.manipulationYaw = manipulationPose.z();
     yawReference.activeYaw = activeBaseReference.z();
     yawReference.blend = 0.0;
